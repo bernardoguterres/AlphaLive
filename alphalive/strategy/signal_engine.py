@@ -35,6 +35,44 @@ ET = ZoneInfo("America/New_York")
 SHADOW_STRATEGIES = frozenset(
     {"bollinger_rsi_combo", "trend_adaptive_rsi", "greenblatt_weekly", "vwap_reversion"}
 )
+_MA_CROSSOVER_DEFAULT_COOLDOWN = 5
+SMA_200_BEAR_FILTER_MIN_BARS = 221
+
+
+def ma_crossover_history_bars(params: dict) -> int:
+    """Minimum bars for both SMAs on the latest and previous bar."""
+    return max(params.get("fast_period", 10), params.get("slow_period", 20)) + 1
+
+
+def ma_crossover_replay_bars(params: dict) -> int:
+    """Fetch enough SMA history to detect crosses across the latest cooldown interval."""
+    return ma_crossover_history_bars(params) + params.get(
+        "cooldown_days", _MA_CROSSOVER_DEFAULT_COOLDOWN
+    )
+
+
+def bear_market_filter_enabled(execution, params) -> bool:
+    """Resolve the execution override, legacy strategy parameter, and environment."""
+    choice = getattr(execution, "bear_market_filter", None)
+    if choice is None and isinstance(execution, dict):
+        choice = execution.get("bear_market_filter")
+    if choice is None:
+        if hasattr(params, "get"):
+            choice = params.get("bear_market_filter")
+        else:
+            choice = getattr(params, "bear_market_filter", None)
+    if choice is not None:
+        return bool(choice)
+
+    try:
+        return parse_bool_env(
+            os.environ.get("ENABLE_BEAR_MARKET_FILTER"),
+            var_name="ENABLE_BEAR_MARKET_FILTER",
+            default=True,
+        )
+    except ValueError:
+        # Preserve the default-on behavior for malformed legacy settings.
+        return True
 
 
 class SignalEngine:
@@ -285,13 +323,17 @@ class SignalEngine:
                 f"(entry ${self._entry_price:.2f}, peak ${self._peak_price:.2f})"
             )
 
-    def generate_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
+    def generate_signal(
+        self, df: pd.DataFrame, *, history_start_known: bool = True
+    ) -> Dict[str, Any]:
         """
         Generate signal for the LAST row of the DataFrame.
 
         Args:
             df: DataFrame with OHLCV columns (open, high, low, close, volume)
                 Must have at least enough rows for indicator warmup
+            history_start_known: Whether MA crossover cooldown is clear at the
+                start of this history. Pass False for a rolling live window.
 
         Returns:
             Dictionary with:
@@ -299,7 +341,7 @@ class SignalEngine:
             - confidence: float 0.0-1.0
             - reason: str (human-readable explanation)
             - indicators: dict (indicator values at last row)
-            - warmup_complete: bool (False if any required indicator is NaN)
+            - warmup_complete: bool (False if the available history is insufficient)
             - generation_time_ms: int (time taken in milliseconds)
 
         Note:
@@ -313,7 +355,11 @@ class SignalEngine:
             logger.warning(
                 "Insufficient data for signal generation (need at least 2 rows)"
             )
-            return self._no_signal("Insufficient data", start_time)
+            return self._no_signal(
+                "Insufficient data",
+                start_time,
+                warmup_complete=self.strategy_name != "ma_crossover",
+            )
 
         # Ensure required columns exist
         required_cols = ["open", "high", "low", "close", "volume"]
@@ -356,7 +402,10 @@ class SignalEngine:
                 return self._no_signal(
                     f"Unknown strategy: {self.strategy_name}", start_time
                 )
-            result = handler(df)
+            if self.strategy_name == "ma_crossover":
+                result = handler(df, history_start_known=history_start_known)
+            else:
+                result = handler(df)
 
         except Exception as e:
             logger.error(f"Signal generation failed: {e}", exc_info=True)
@@ -443,37 +492,32 @@ class SignalEngine:
     # =========================================================================
 
     @staticmethod
-    def _apply_cooldown_stateless(raw_signal: pd.Series, cooldown: int) -> pd.Series:
-        """Reconstruct AlphaLab's cooldown suppression deterministically from
-        the raw (unfiltered) signal series computed over the full window the
-        caller supplied - no persistent engine state required.
+    def _latest_ma_cooldown_signal(
+        raw_signal: pd.Series, cooldown: int, *, history_start_known: bool
+    ) -> Optional[int]:
+        """Replay possible cooldowns, returning None when the last BUY is uncertain."""
+        latest = int(raw_signal.iloc[-1])
+        if latest != 1 or cooldown <= 0:
+            return latest
 
-        Ports AlphaLab's BaseStrategy._apply_cooldown() bar-for-bar (audit
-        remediation 2026-08-15, Prompt 2.5 issue 1): a signal at position i is
-        suppressed if it falls within `cooldown` bars of the previous
-        non-suppressed signal. Correctness depends on the caller supplying
-        enough leading history that no cooldown-relevant prior signal falls
-        outside the window - true for this parity harness (full history from
-        bar 0) and true in production (200-250 bar fetches vs. cooldown_days
-        typically 0-20), but not guaranteed for an arbitrarily short window.
-        """
-        if cooldown <= 0:
-            return raw_signal
-        # Entry-only cooldown (2026-10, both repos): a BUY within `cooldown`
-        # bars of the previous emitted signal is suppressed; exits never are.
-        values = raw_signal.to_numpy()
-        out = values.copy()
-        last_signal_idx = -cooldown - 1
-        for i in range(len(values)):
-            if values[i] == 0:
-                continue
-            if values[i] > 0 and i - last_signal_idx <= cooldown:
-                out[i] = 0
-                continue
-            last_signal_idx = i
-        return pd.Series(out, index=raw_signal.index)
+        # Each value counts how many upcoming bars still suppress a BUY.
+        # Every SELL resets cooldown. An eligible BUY resets it only when clear.
+        remaining = {0} if history_start_known else set(range(cooldown + 1))
+        for raw in raw_signal.to_numpy()[:-1]:
+            if raw == -1:
+                remaining = {cooldown}
+            elif raw == 1:
+                remaining = {cooldown if bars == 0 else bars - 1 for bars in remaining}
+            else:
+                remaining = {max(bars - 1, 0) for bars in remaining}
 
-    def _ma_crossover_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
+        if 0 not in remaining:
+            return 0
+        return 1 if len(remaining) == 1 else None
+
+    def _ma_crossover_signal(
+        self, df: pd.DataFrame, *, history_start_known: bool = True
+    ) -> Dict[str, Any]:
         """
         Moving Average Crossover Strategy.
 
@@ -493,21 +537,22 @@ class SignalEngine:
         volume_confirmation = self.params.get("volume_confirmation", False)
         volume_avg_period = self.params.get("volume_avg_period", 20)
         min_separation_pct = self.params.get("min_separation_pct", 0.0)
-        cooldown_days = self.params.get("cooldown_days", 5)
+        cooldown_days = self.params.get("cooldown_days", _MA_CROSSOVER_DEFAULT_COOLDOWN)
 
         fast_col = f"sma_{fast_period}"
         slow_col = f"sma_{slow_period}"
 
-        # Check warmup
-        if pd.isna(df[fast_col].iloc[-1]) or pd.isna(df[slow_col].iloc[-1]):
+        fast = df[fast_col]
+        slow = df[slow_col]
+        if fast.tail(2).isna().any() or slow.tail(2).isna().any():
+            min_bars = ma_crossover_history_bars(self.params)
             return self._no_signal(
-                f"Warmup incomplete (need {slow_period} bars)",
+                f"Warmup incomplete (need {min_bars} bars with both SMAs ready "
+                "on the last two)",
                 time.time(),
                 warmup_complete=False,
             )
 
-        fast = df[fast_col]
-        slow = df[slow_col]
         current_price = df["close"].iloc[-1]
 
         prev_fast = fast.shift(1)
@@ -539,8 +584,31 @@ class SignalEngine:
         raw_signal[buy_mask] = 1
         raw_signal[sell_mask] = -1
 
-        final_signal = self._apply_cooldown_stateless(raw_signal, cooldown_days)
-        last_signal = final_signal.iloc[-1]
+        if not history_start_known and cooldown_days > 0 and buy_mask.iloc[-1]:
+            # Start at the last contiguous run of comparable bars. Leading
+            # SMA warmup rows (or gaps) cannot clear an unknown cooldown.
+            comparable = (
+                fast.notna() & slow.notna() & prev_fast.notna() & prev_slow.notna()
+            )
+            if volume_confirmation and volume_ma_col in df.columns:
+                # A possible earlier BUY with no volume average is uncertain.
+                comparable &= ~(cross_up & sep_ok & df[volume_ma_col].isna())
+            gaps = np.flatnonzero(~comparable.to_numpy())
+            if gaps.size:
+                raw_signal = raw_signal.iloc[gaps[-1] + 1 :]
+
+        last_signal = self._latest_ma_cooldown_signal(
+            raw_signal, cooldown_days, history_start_known=history_start_known
+        )
+        if last_signal is None:
+            return {
+                **self._no_signal(
+                    "MA crossover cooldown is ambiguous with the available history",
+                    time.time(),
+                    warmup_complete=False,
+                ),
+                "cooldown_ambiguous": True,
+            }
 
         fast_curr = fast.iloc[-1]
         slow_curr = slow.iloc[-1]
@@ -1497,45 +1565,10 @@ class SignalEngine:
 
         Returns False if insufficient data so the filter never blocks during warmup.
         """
-        # Env toggle (default ON). MASTER_PLAN documented this toggle since
-        # 2026-05 but it was never implemented - the filter was always-on.
-        # Parity tests also need it off: the filter is a deliberate
-        # AlphaLive-only overlay, not part of the shared signal logic.
-        #
-        # Uses the shared parse_bool_env rather than an ad-hoc string check
-        # (was `.lower() in ("false", "0", "no")`, missed in the earlier
-        # boolean-env-parsing consolidation since it doesn't match the
-        # os.getenv(...) == "true" shape that pass was grepped for). Unlike
-        # that consolidation's other call sites, a malformed value here must
-        # NOT raise - this check runs outside generate_signal's try/except
-        # (see the "Route to strategy-specific logic" block above), so an
-        # uncaught ValueError would crash signal generation entirely. Fail
-        # toward the filter staying ON (the protective direction, and what
-        # the old code already did for any unrecognized value) instead.
-        cfg_filter = None
-        if hasattr(self, "config") and hasattr(self.config, "execution"):
-            cfg_filter = getattr(self.config.execution, "bear_market_filter", None)
-            if cfg_filter is None and isinstance(self.config.execution, dict):
-                cfg_filter = self.config.execution.get("bear_market_filter", None)
-        if cfg_filter is None and hasattr(self, "params"):
-            if isinstance(self.params, dict) or hasattr(self.params, "get"):
-                cfg_filter = self.params.get("bear_market_filter", None)
-            else:
-                cfg_filter = getattr(self.params, "bear_market_filter", None)
-        if cfg_filter is not None:
-            if not cfg_filter:
-                return False
-        else:
-            try:
-                filter_enabled = parse_bool_env(
-                    os.environ.get("ENABLE_BEAR_MARKET_FILTER"),
-                    var_name="ENABLE_BEAR_MARKET_FILTER",
-                    default=True,
-                )
-            except ValueError:
-                filter_enabled = True
-            if not filter_enabled:
-                return False
+        if not bear_market_filter_enabled(
+            getattr(self.config, "execution", None), self.params
+        ):
+            return False
 
         # Weekly strategies use slow_sma as the trend filter equivalent of SMA_200
         if self.strategy_name == "greenblatt_weekly":
@@ -1555,7 +1588,7 @@ class SignalEngine:
             return bool(price_below and (sma_now < sma_prev))
 
         # Daily strategies: standard SMA_200 filter
-        if "sma_200" not in df.columns or len(df) < 221:
+        if "sma_200" not in df.columns or len(df) < SMA_200_BEAR_FILTER_MIN_BARS:
             return False
 
         sma_now = df["sma_200"].iloc[-1]

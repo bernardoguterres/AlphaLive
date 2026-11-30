@@ -25,6 +25,7 @@ Signal-data policy (2026-10 repair):
 import logging
 import os
 from datetime import datetime, time as _time, timedelta
+from math import ceil
 from typing import Optional, Callable, Any
 from zoneinfo import ZoneInfo
 
@@ -88,9 +89,7 @@ class MarketDataFetcher:
         # IEX is the free-tier feed (a small share of consolidated volume);
         # set ALPACA_DATA_FEED=sip on a subscription that includes it.
         self.feed = os.environ.get("ALPACA_DATA_FEED", "iex")
-        self.cache = (
-            {}
-        )  # {ticker: {"bars": df, "timestamp": datetime, "timeframe": str}}
+        self.cache = {}
         self.cache_ttl_seconds = 300  # 5 minutes for intraday data
         # Weekly bars change at most once per day; cache for a full trading day
         self._weekly_cache_ttl_seconds = 24 * 3600
@@ -117,7 +116,7 @@ class MarketDataFetcher:
             ValueError: If data is missing or insufficient
         """
         # Check cache first
-        cached = self._get_from_cache(ticker, timeframe)
+        cached = self._get_from_cache(ticker, timeframe, lookback_bars)
         if cached is not None:
             return cached
 
@@ -130,17 +129,20 @@ class MarketDataFetcher:
 
             # Calculate start date (fetch extra to ensure we have enough)
             # For daily: lookback_bars * 2 days (accounts for weekends/holidays)
-            # For intraday: more conservative multiplier
             if timeframe == "1Week":
                 # Fetch daily bars and resample: need lookback_bars weeks of daily data
                 # Add 20% buffer for weekends/holidays
                 days_back = int(lookback_bars * 7 * 1.2)
             elif timeframe == "1Day":
                 days_back = lookback_bars * 2
-            elif timeframe == "1Hour":
-                days_back = max(lookback_bars // 6 + 5, 30)  # ~6 hours/day, add buffer
-            else:  # 15Min
-                days_back = max(lookback_bars // 26 + 5, 14)  # ~26 bars/day, add buffer
+            else:  # 1Hour or 15Min
+                bars_per_session, min_days = (
+                    (6, 30) if timeframe == "1Hour" else (26, 14)
+                )
+                # Convert regular sessions to calendar days. Allow for
+                # holidays, shortened sessions and a partial day at either end.
+                calendar_days = lookback_bars * 7 / (bars_per_session * 5)
+                days_back = max(min_days, ceil(calendar_days * 1.05) + 5)
 
             start_date = datetime.now(ET) - timedelta(days=days_back)
             end_date = datetime.now(ET)
@@ -179,7 +181,9 @@ class MarketDataFetcher:
                 df.index = df.index.tz_convert(ET)
 
             # Completed bars only (see module docstring).
-            df = self._drop_incomplete_bars(df, fetch_tf_name(timeframe), datetime.now(ET))
+            df = self._drop_incomplete_bars(
+                df, fetch_tf_name(timeframe), datetime.now(ET)
+            )
             if df.empty:
                 raise ValueError(f"No completed bars returned for {ticker}")
 
@@ -207,6 +211,7 @@ class MarketDataFetcher:
                 "bars": df,
                 "timestamp": datetime.now(ET),
                 "timeframe": timeframe,
+                "lookback_bars": lookback_bars,
             }
 
             return df
@@ -251,13 +256,16 @@ class MarketDataFetcher:
                 f"Unable to get current price for {ticker}: latest trade unavailable"
             ) from e
 
-    def _get_from_cache(self, ticker: str, timeframe: str) -> Optional[pd.DataFrame]:
+    def _get_from_cache(
+        self, ticker: str, timeframe: str, lookback_bars: int
+    ) -> Optional[pd.DataFrame]:
         """
-        Return cached data if still fresh.
+        Return fresh cached data from a fetch covering the requested lookback.
 
         Args:
             ticker: Stock ticker
             timeframe: Timeframe string
+            lookback_bars: Number of bars requested
 
         Returns:
             Cached DataFrame if valid, None otherwise
@@ -272,6 +280,12 @@ class MarketDataFetcher:
                 f"Cache miss for {ticker}: timeframe mismatch "
                 f"({cached.get('timeframe')} != {timeframe})"
             )
+            return None
+
+        # A successful fetch can return fewer bars than requested. Reuse it
+        # until the TTL expires unless the caller asks for a larger fetch.
+        if lookback_bars > cached.get("lookback_bars", len(cached["bars"])):
+            logger.debug(f"Cache miss for {ticker}: larger lookback requested")
             return None
 
         ttl = (
@@ -401,7 +415,9 @@ class MarketDataFetcher:
             )
 
     @staticmethod
-    def _drop_incomplete_bars(df: pd.DataFrame, timeframe: str, now: datetime) -> pd.DataFrame:
+    def _drop_incomplete_bars(
+        df: pd.DataFrame, timeframe: str, now: datetime
+    ) -> pd.DataFrame:
         """Drop bars whose session/interval has not finished at `now` (ET).
 
         Daily bars (Alpaca labels them at the session date's midnight ET):
@@ -421,7 +437,11 @@ class MarketDataFetcher:
             closed_today = now.astimezone(ET).time() >= _MARKET_CLOSE_TIME
             keep = [(d < today) or (d == today and closed_today) for d in dates]
         else:
-            step = pd.Timedelta(minutes=15) if timeframe == "15Min" else pd.Timedelta(hours=1)
+            step = (
+                pd.Timedelta(minutes=15)
+                if timeframe == "15Min"
+                else pd.Timedelta(hours=1)
+            )
             now_ts = pd.Timestamp(now)
             keep = [(ts + step) <= now_ts for ts in idx]
         dropped = len(df) - sum(keep)
