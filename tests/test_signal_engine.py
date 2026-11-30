@@ -4,12 +4,14 @@ Test Signal Generation Engine
 Tests for alphalive/strategy/signal_engine.py - signal generation for all 5 strategies.
 """
 
+import json
 from datetime import datetime
 from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 
+from alphalive.config import load_strategy
 from alphalive.strategy import indicators
 from alphalive.strategy.signal_engine import SignalEngine
 from alphalive.strategy_schema import StrategySchema
@@ -464,6 +466,54 @@ def test_rsi_mean_reversion_sell_when_overbought(
     assert signal is not None
     # With strong uptrend, should eventually generate signal
     assert signal["signal"] in ["SELL", "HOLD"]
+
+
+@pytest.mark.parametrize(
+    "use_adx_filter,inside_bar,expected_signal",
+    [
+        pytest.param(False, False, "BUY", id="filter-off"),
+        pytest.param(True, False, "HOLD", id="adx-above-threshold"),
+        pytest.param(True, True, "HOLD", id="adx-undefined"),
+    ],
+)
+def test_rsi_mean_reversion_adx_filter(
+    sample_strategy_dict,
+    tmp_path,
+    monkeypatch,
+    use_adx_filter,
+    inside_bar,
+    expected_signal,
+):
+    monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
+    dates = pd.bdate_range("2024-01-02", periods=221)
+    close = pd.Series([100.0] * 220 + [99.0], index=dates)
+    bars = pd.DataFrame(
+        {
+            "open": close,
+            "high": close + 0.5,
+            "low": close - 0.5,
+            "close": close,
+            "volume": 10_000,
+        }
+    )
+    if inside_bar:
+        # An oversold close with no directional movement, so ADX is undefined.
+        bars["low"] = 98.5
+
+    sample_strategy_dict["strategy"]["name"] = "rsi_mean_reversion"
+    sample_strategy_dict["strategy"]["parameters"] = {
+        "rsi_period": 2,
+        "use_bb_confirmation": False,
+        "use_adx_filter": use_adx_filter,
+        "adx_threshold": 25,
+    }
+    strategy_path = tmp_path / "strategy.json"
+    strategy_path.write_text(json.dumps(sample_strategy_dict), encoding="utf-8")
+    signal = SignalEngine(load_strategy(str(strategy_path))).generate_signal(bars)
+
+    assert signal["warmup_complete"]
+    assert signal["indicators"]["rsi_2"] == 0
+    assert signal["signal"] == expected_signal, signal
 
 
 def test_momentum_breakout_buy_on_breakout_with_volume(
