@@ -14,6 +14,7 @@ Expected: <0.5s for 200 bars on Railway's shared vCPU
 import logging
 import os
 import time
+from copy import deepcopy
 from typing import Callable, Dict, Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -110,6 +111,8 @@ class SignalEngine:
         self._vwap_position: int = 0  # 0=flat, 1=long, -1=short (bookkeeping)
         self._vwap_bars_since_signal: int = 10**9  # large = no cooldown at start
         self._is_new_bar: bool = True  # set per generate_signal() call
+        self._last_bar_ts: Optional[Any] = None
+        self._last_bar_count: int = 0
 
         # ma_crossover re-entry after a protective exit (opt-in via
         # reentry_after_protective_exit). ISO timestamp (ET) of the last
@@ -136,11 +139,10 @@ class SignalEngine:
         # a veto after the SELL is emitted would desync engine state.
         self.min_hold_checker: Optional[Callable[[], bool]] = None
 
-        # Indicator cache: skip recalculation when the same bar is checked again
-        # (e.g. exit-checks during market hours reuse the morning's indicator values)
+        # Keep snapshots of the inputs so caller corrections invalidate the cache.
+        self._cached_raw_df: Optional[pd.DataFrame] = None
+        self._cached_indicator_settings: Optional[tuple[str, Dict[str, Any]]] = None
         self._cached_df: Optional[pd.DataFrame] = None
-        self._cached_last_ts: Optional[Any] = None
-        self._cached_df_len: int = 0
 
         # Dispatch table, derived from indicators.py's strategy registry rather
         # than a second hardcoded name list - adding a new strategy means one
@@ -368,29 +370,35 @@ class SignalEngine:
             logger.error(f"Missing required columns: {missing_cols}")
             return self._no_signal(f"Missing columns: {missing_cols}", start_time)
 
-        # Add indicators - skip if the last bar and row count are unchanged
-        last_ts = df.index[-1] if len(df.index) else None
-        cache_hit = (
-            self._cached_df is not None
-            and last_ts == self._cached_last_ts
-            and len(df) == self._cached_df_len
+        last_ts = df.index[-1]
+        bar_count = len(df)
+        # Preserve the cooldown clock: a changed timestamp or history length
+        # advances it, while corrections to the same window leave it in place.
+        self._is_new_bar = not (
+            last_ts == self._last_bar_ts and bar_count == self._last_bar_count
         )
-        # New-bar flag for stateful bar counting (vwap_reversion cooldown):
-        # repeat checks on the same bar must not advance the count.
-        self._is_new_bar = not cache_hit
-        if cache_hit:
+
+        settings = (self.strategy_name, self.params)
+        if (
+            self._cached_df is not None
+            and settings == self._cached_indicator_settings
+            and df.equals(self._cached_raw_df)
+        ):
             df = self._cached_df
         else:
             try:
-                df = indicators.add_all_for_strategy(
-                    df, self.strategy_name, self.params
-                )
+                raw_snapshot = df.copy()
+                settings_snapshot = deepcopy(settings)
+                df = indicators.add_all_for_strategy(raw_snapshot, *settings_snapshot)
             except Exception as e:
                 logger.error(f"Failed to add indicators: {e}", exc_info=True)
                 return self._no_signal(f"Indicator calculation failed: {e}", start_time)
+            self._cached_raw_df = raw_snapshot
+            self._cached_indicator_settings = settings_snapshot
             self._cached_df = df
-            self._cached_last_ts = last_ts
-            self._cached_df_len = len(df)
+
+        self._last_bar_ts = last_ts
+        self._last_bar_count = bar_count
 
         # Route to strategy-specific logic. The strategy ALWAYS runs first,
         # so its exits are never pre-empted by a live-only entry filter.
