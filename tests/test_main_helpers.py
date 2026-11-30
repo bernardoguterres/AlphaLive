@@ -396,17 +396,19 @@ def test_daily_ma_crossover_requires_previous_slow_sma(
     ticker, signal, reason = bot_state.record_signal.call_args.args
     generate.assert_called_once()
     assert ticker == cfg.ticker
-    if has_previous_sma:
-        assert signal == "BUY", reason
-        bot_state.mark_daily_eval_done.assert_called_once_with(cfg.ticker, "2025-11-25")
-    else:
-        assert signal == "HOLD"
-        assert "Warmup incomplete" in reason
-        bot_state.mark_daily_eval_done.assert_not_called()
+    assert signal == "HOLD"
+    bot_state.mark_daily_eval_done.assert_not_called()
     assert len(generate.call_args.args[0]) == available_bars
-    market_data.get_latest_bars.assert_called_once_with(
-        ticker=cfg.ticker, timeframe="1Day", lookback_bars=slow_period + 6
-    )
+    lookbacks = [slow_period + 6]
+    if has_previous_sma:
+        assert "cooldown is ambiguous" in reason
+        assert engine.generate_signal(bars)["signal"] == "BUY"
+        lookbacks.append(max(250, slow_period + 6) + 100)
+    else:
+        assert "Warmup incomplete" in reason
+    assert [
+        c.kwargs["lookback_bars"] for c in market_data.get_latest_bars.call_args_list
+    ] == lookbacks
     broker.get_account.assert_not_called()
     order_manager.execute_signal.assert_not_called()
 
@@ -1296,8 +1298,10 @@ def test_check_signal_for_strategy_buy_signal_error_status(sample_strategy_confi
     )
 
 
+@pytest.mark.parametrize("expand", [False, True], ids=["initial", "expanded"])
 def test_check_signal_for_strategy_timeout_bounds_wall_clock_time(
     sample_strategy_config,
+    expand,
 ):
     """Regression test for audit bug 2.7: the signal-generation timeout
     previously didn't bound wall-clock time at all, because the
@@ -1311,16 +1315,24 @@ def test_check_signal_for_strategy_timeout_bounds_wall_clock_time(
     lasts.
     """
     import time as time_module
+    from threading import Event
 
     now_et = datetime(2024, 1, 2, 9, 40, tzinfo=ET)
     market_data = Mock()
-    market_data.get_latest_bars.return_value = _make_ohlcv_df()
+    bars = _make_ohlcv_df()
+    market_data.get_latest_bars.side_effect = [bars.tail(3), bars]
 
     timeout_seconds = 0.3
     hang_seconds = 3.0  # much longer than the configured timeout
+    release = Event()
+    started = Event()
 
-    def _hang(df):
-        time_module.sleep(hang_seconds)
+    def _hang(df, *, history_start_known):
+        assert history_start_known is False
+        if expand and len(df) == 3:
+            return {"cooldown_ambiguous": True}
+        started.set()
+        release.wait(hang_seconds)
         return {"signal": "HOLD", "confidence": 0.0, "reason": "should never get here"}
 
     signal_engine = Mock()
@@ -1332,22 +1344,26 @@ def test_check_signal_for_strategy_timeout_bounds_wall_clock_time(
     order_manager_map = {sample_strategy_config.ticker: order_manager}
 
     notifier = Mock()
+    bot_state = Mock()
 
     start = time_module.monotonic()
-    main_module._check_signal_for_strategy(
-        sample_strategy_config,
-        now_et,
-        set(),
-        {},
-        market_data,
-        signal_engine_map,
-        order_manager_map,
-        None,
-        Mock(),
-        notifier,
-        main_module.GlobalRiskManager(),
-        Mock(),
-    )
+    try:
+        main_module._check_signal_for_strategy(
+            sample_strategy_config,
+            now_et,
+            set(),
+            {},
+            market_data,
+            signal_engine_map,
+            order_manager_map,
+            None,
+            Mock(),
+            notifier,
+            main_module.GlobalRiskManager(),
+            bot_state,
+        )
+    finally:
+        release.set()
     elapsed = time_module.monotonic() - start
 
     # Must resume close to the configured timeout (generous margin for test
@@ -1358,8 +1374,14 @@ def test_check_signal_for_strategy_timeout_bounds_wall_clock_time(
         f"Signal check took {elapsed:.2f}s, expected close to the "
         f"{timeout_seconds}s timeout, not anywhere near the {hang_seconds}s hang"
     )
+    assert started.is_set()
+    assert market_data.get_latest_bars.call_count == (2 if expand else 1)
     order_manager.execute_signal.assert_not_called()
-    notifier.send_error_alert.assert_called_once()
+    bot_state.mark_daily_eval_done.assert_not_called()
+    notifier.send_error_alert.assert_called_once_with(
+        f"⏱️ Signal generation timeout: {sample_strategy_config.ticker} "
+        f"(exceeded {timeout_seconds}s)"
+    )
 
 
 def test_check_signal_for_strategy_corporate_action_detected(sample_strategy_config):

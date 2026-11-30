@@ -298,13 +298,17 @@ class SignalEngine:
                 f"(entry ${self._entry_price:.2f}, peak ${self._peak_price:.2f})"
             )
 
-    def generate_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
+    def generate_signal(
+        self, df: pd.DataFrame, *, history_start_known: bool = True
+    ) -> Dict[str, Any]:
         """
         Generate signal for the LAST row of the DataFrame.
 
         Args:
             df: DataFrame with OHLCV columns (open, high, low, close, volume)
                 Must have at least enough rows for indicator warmup
+            history_start_known: Whether MA crossover cooldown is clear at the
+                start of this history. Pass False for a rolling live window.
 
         Returns:
             Dictionary with:
@@ -312,7 +316,7 @@ class SignalEngine:
             - confidence: float 0.0-1.0
             - reason: str (human-readable explanation)
             - indicators: dict (indicator values at last row)
-            - warmup_complete: bool (False if any required indicator is NaN)
+            - warmup_complete: bool (False if the available history is insufficient)
             - generation_time_ms: int (time taken in milliseconds)
 
         Note:
@@ -373,7 +377,10 @@ class SignalEngine:
                 return self._no_signal(
                     f"Unknown strategy: {self.strategy_name}", start_time
                 )
-            result = handler(df)
+            if self.strategy_name == "ma_crossover":
+                result = handler(df, history_start_known=history_start_known)
+            else:
+                result = handler(df)
 
         except Exception as e:
             logger.error(f"Signal generation failed: {e}", exc_info=True)
@@ -460,34 +467,32 @@ class SignalEngine:
     # =========================================================================
 
     @staticmethod
-    def _apply_cooldown_stateless(raw_signal: pd.Series, cooldown: int) -> pd.Series:
-        """Reconstruct AlphaLab's cooldown suppression deterministically from
-        the raw (unfiltered) signal series computed over the full window the
-        caller supplied - no persistent engine state required.
+    def _latest_ma_cooldown_signal(
+        raw_signal: pd.Series, cooldown: int, *, history_start_known: bool
+    ) -> Optional[int]:
+        """Replay possible cooldowns, returning None when the last BUY is uncertain."""
+        latest = int(raw_signal.iloc[-1])
+        if latest != 1 or cooldown <= 0:
+            return latest
 
-        Ports AlphaLab's entry-only cooldown: a BUY is suppressed within
-        `cooldown` bars of the previous emitted signal. Live fetches include
-        enough SMA history to detect crosses in that interval when available.
-        At the start of a rolling window, a BUY's eligibility can still
-        depend on an earlier signal whose cross is outside the replay window.
-        """
-        if cooldown <= 0:
-            return raw_signal
-        # Entry-only cooldown (2026-10, both repos): a BUY within `cooldown`
-        # bars of the previous emitted signal is suppressed; exits never are.
-        values = raw_signal.to_numpy()
-        out = values.copy()
-        last_signal_idx = -cooldown - 1
-        for i in range(len(values)):
-            if values[i] == 0:
-                continue
-            if values[i] > 0 and i - last_signal_idx <= cooldown:
-                out[i] = 0
-                continue
-            last_signal_idx = i
-        return pd.Series(out, index=raw_signal.index)
+        # Each value counts how many upcoming bars still suppress a BUY.
+        # Every SELL resets cooldown. An eligible BUY resets it only when clear.
+        remaining = {0} if history_start_known else set(range(cooldown + 1))
+        for raw in raw_signal.to_numpy()[:-1]:
+            if raw == -1:
+                remaining = {cooldown}
+            elif raw == 1:
+                remaining = {cooldown if bars == 0 else bars - 1 for bars in remaining}
+            else:
+                remaining = {max(bars - 1, 0) for bars in remaining}
 
-    def _ma_crossover_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
+        if 0 not in remaining:
+            return 0
+        return 1 if len(remaining) == 1 else None
+
+    def _ma_crossover_signal(
+        self, df: pd.DataFrame, *, history_start_known: bool = True
+    ) -> Dict[str, Any]:
         """
         Moving Average Crossover Strategy.
 
@@ -554,8 +559,31 @@ class SignalEngine:
         raw_signal[buy_mask] = 1
         raw_signal[sell_mask] = -1
 
-        final_signal = self._apply_cooldown_stateless(raw_signal, cooldown_days)
-        last_signal = final_signal.iloc[-1]
+        if not history_start_known and cooldown_days > 0 and buy_mask.iloc[-1]:
+            # Start at the last contiguous run of comparable bars. Leading
+            # SMA warmup rows (or gaps) cannot clear an unknown cooldown.
+            comparable = (
+                fast.notna() & slow.notna() & prev_fast.notna() & prev_slow.notna()
+            )
+            if volume_confirmation and volume_ma_col in df.columns:
+                # A possible earlier BUY with no volume average is uncertain.
+                comparable &= ~(cross_up & sep_ok & df[volume_ma_col].isna())
+            gaps = np.flatnonzero(~comparable.to_numpy())
+            if gaps.size:
+                raw_signal = raw_signal.iloc[gaps[-1] + 1 :]
+
+        last_signal = self._latest_ma_cooldown_signal(
+            raw_signal, cooldown_days, history_start_known=history_start_known
+        )
+        if last_signal is None:
+            return {
+                **self._no_signal(
+                    "MA crossover cooldown is ambiguous with the available history",
+                    time.time(),
+                    warmup_complete=False,
+                ),
+                "cooldown_ambiguous": True,
+            }
 
         fast_curr = fast.iloc[-1]
         slow_curr = slow.iloc[-1]
