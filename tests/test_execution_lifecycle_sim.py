@@ -15,12 +15,15 @@ import subprocess
 import sys
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Event, get_ident
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 import requests
 
+from alphalive import main
 from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.execution.order_manager import OrderManager
 from alphalive.execution.risk_manager import GlobalRiskManager, RiskManager
@@ -820,6 +823,108 @@ def test_buy_checks_risk_after_reconciling_pending_close(
     assert sim.client_ids() == [entry_id, close_id]
     assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
     state.close()
+
+
+@pytest.fixture
+def partially_closed_trade(sim, tmp_path):
+    path = tmp_path / "s.json"
+    overrides = {"risk": {"max_daily_loss_pct": 0.3}}
+    om, _, state = build(sim, path, overrides, exclusive=True)
+    start = len(sim.state.requests)
+    assert submit(om, BUY)["status"] == "success"
+    assert not any(r["path"] == "/v2/account" for r in sim.state.requests[start:])
+    entry_id = last_coid(sim)
+    ctl(sim, "fill", client_order_id=entry_id, qty=100, price=100.0)
+    om.sync_open_intents()
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    close_id = last_coid(sim)
+    ctl(sim, "fill", client_order_id=close_id, qty=40, price=98.0)
+    om.sync_open_intents()
+    state.close()
+    om, risk, state = build(sim, path, overrides, exclusive=True)
+    try:
+        assert risk.daily_pnl == pytest.approx(-80.0)
+        yield om, risk, state, [entry_id, close_id]
+    finally:
+        state.close()
+
+
+def test_buy_refreshes_equity_when_reconciliation_books_a_fill(
+    sim, partially_closed_trade
+):
+    om, risk, state, order_ids = partially_closed_trade
+    stale_equity = om.broker.get_account().equity
+    assert stale_equity == pytest.approx(99_920.0)
+    assert risk.global_risk.check_global_daily_loss(stale_equity, 0.3)[0]
+    ctl(sim, "fill", client_order_id=order_ids[-1], qty=60, price=96.34)
+    assert sim.state.cash == pytest.approx(99_700.40)
+    assert sim.state.cash * 0.003 < 299.60 < stale_equity * 0.003
+    start = len(sim.state.requests)
+
+    result = submit(om, BUY, equity=stale_equity)
+
+    assert risk.daily_pnl == pytest.approx(-299.60)
+    assert state.state["daily_pnl"] == pytest.approx(-299.60)
+    assert not risk.global_risk.is_trading_halted()
+    assert result["status"] == "blocked" and "Daily loss limit hit" in result["reason"]
+    assert state.list_open_intents() == []
+    assert sim.client_ids() == order_ids
+    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
+    assert len(state.list_all_intents()) == 2
+    assert sum(r["path"] == "/v2/account" for r in sim.state.requests[start:]) == 1
+
+
+def test_main_rechecks_portfolio_loss_after_same_call_close_fill(
+    sim, partially_closed_trade, caplog
+):
+    om, risk, state, order_ids = partially_closed_trade
+    global_risk = risk.global_risk
+    other_risk = RiskManager(
+        om.config.risk, om.config.execution, "other", om.config.safety_limits
+    )
+    other_risk.record_trade("MSFT", -200.0)
+    global_risk.register_strategy("MSFT", other_risk)
+    assert risk.daily_pnl + other_risk.daily_pnl == pytest.approx(-280.0)
+    ctl(sim, "fill", client_order_id=order_ids[-1], qty=60, price=99.0)
+    assert sim.state.cash * 0.003 == pytest.approx(299.58)
+
+    market_data = Mock()
+    market_data.get_latest_bars.return_value = pd.DataFrame(
+        {"open": [80.0, 80.0], "close": [80.0, 80.0]},
+        index=pd.date_range("2024-01-01", periods=2),
+    )
+    market_data.get_current_price.return_value = 80.0
+    engine = Mock()
+    engine.generate_signal.return_value = {**BUY, "confidence": 1.0}
+    engine.get_state.return_value = {}
+    start = len(sim.state.requests)
+
+    main._check_signal_for_strategy(
+        om.config,
+        datetime(2024, 1, 2, 9, 40, tzinfo=main.ET),
+        set(),
+        {},
+        market_data,
+        {"AAPL": engine},
+        {"AAPL": om},
+        None,
+        om.broker,
+        Mock(),
+        global_risk,
+        state,
+    )
+
+    assert risk.daily_pnl == pytest.approx(-140.0)
+    assert state.state["daily_pnl"] == pytest.approx(-140.0)
+    assert global_risk.is_trading_halted()
+    assert global_risk.get_global_stats()["start_equity"] == pytest.approx(99_860.0)
+    assert global_risk.get_global_stats()["total_pnl"] == pytest.approx(-340.0)
+    assert "Trade blocked (global): GLOBAL daily loss limit exceeded" in caplog.text
+    assert state.list_open_intents() == []
+    assert sim.client_ids() == order_ids
+    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
+    assert len(state.list_all_intents()) == 2
+    assert sum(r["path"] == "/v2/account" for r in sim.state.requests[start:]) == 2
 
 
 def test_read_only_transport_blocks_every_broker_mutation(sim, tmp_path, monkeypatch):

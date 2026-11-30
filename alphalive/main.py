@@ -1007,7 +1007,6 @@ def _check_signal_for_strategy(
                     global_can_trade, global_reason = True, "OK"
 
                 if not global_can_trade:
-                    logger.warning(f"Trade blocked (global): {global_reason}")
                     result = {"status": "blocked", "reason": global_reason}
                 else:
                     try:
@@ -1057,6 +1056,12 @@ def _check_signal_for_strategy(
                             f"| confirmed filled {result.get('filled_qty')}"
                         )
                 elif result["status"] == "blocked":
+                    if (
+                        signal_result["signal"] == "BUY"
+                        and global_risk.is_trading_halted()
+                    ):
+                        halt_reason = global_risk.get_global_stats()["halt_reason"]
+                        logger.warning(f"Trade blocked (global): {halt_reason}")
                     logger.warning(f"Trade blocked: {result['reason']}")
                     logger.info(
                         f"Trade decision | Signal: {signal_result['signal']} | "
