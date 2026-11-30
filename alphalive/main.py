@@ -364,11 +364,24 @@ def _restore_engine_states(
         engine = signal_engine_map[ticker]
         saved = bot_state.get_engine_state(ticker)
         ledger_entry = bot_state.get_open_positions().get(ticker)
+        if (
+            saved
+            and strategy_config.strategy.name == "vwap_reversion"
+            and saved.get("vwap_position") in (-1, "-1")
+        ):
+            engine.restore_state(saved)
+            if ledger_entry is not None:
+                engine.sync_position(
+                    True,
+                    entry_price=ledger_entry.get("entry_price", 0.0),
+                    peak_price=bot_state.get_position_high(ticker),
+                )
+            bot_state.save_engine_state(ticker, engine.get_state())
+            continue
 
         if ledger_entry is None:
             # No broker position. Long-implying state must be cleared, but
-            # position-free bookkeeping (vwap short/cooldown counters) is
-            # legitimate while flat and must survive the restart.
+            # position-free bookkeeping such as the VWAP cooldown survives.
             if saved:
                 sanitized = dict(saved)
                 if sanitized.get("in_position") or sanitized.get("vwap_position") == 1:
