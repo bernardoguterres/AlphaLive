@@ -23,6 +23,7 @@ on both services).
 import asyncio
 import logging
 import time
+from datetime import date, datetime, timezone
 from typing import Optional
 
 import httpx
@@ -69,7 +70,7 @@ GATE_STATUS_INVALID_RESPONSE_BYPASS = (
     "invalid_response_bypass"  # impossible field combination - fail open
 )
 GATE_STATUS_STALE_BYPASS = (
-    "stale_bypass"  # data exists but none within AlphaSignal's freshness window
+    "stale_bypass"  # the score has no current basis within the freshness window
 )
 # The configured URL answers but is not AlphaSignal (or speaks an
 # incompatible sentiment contract). A configuration error, not an outage:
@@ -145,6 +146,47 @@ def _detect_contract_issue(data: dict, latest_score: Optional[float]) -> Optiona
     return None
 
 
+def _has_reliable_partial_score(data: dict, latest_score: Optional[float]) -> bool:
+    reliable_count = data.get("reliable_chunk_count")
+    return (
+        data.get("degradation_reason") == "partial_extraction_failure"
+        and reliable_count is not None
+        and reliable_count > 0
+        and latest_score is not None
+    )
+
+
+def _check_evidence_freshness(
+    signals: object, freshness_days: object, receipt_day: date
+) -> tuple[bool, str | None]:
+    """Return whether any contributor expired and any freshness contract issue."""
+    if type(freshness_days) is not int or freshness_days < 0:
+        return False, "freshness_days must be a non-negative integer"
+    if not isinstance(signals, list) or not signals:
+        return False, "scored response has no list of contributing signals"
+
+    # AlphaSignal emits one signal per contributing document. last_document_date
+    # can refer to a newer document whose extraction failed.
+    expired = False
+    for signal in signals:
+        date_text = signal.get("date") if isinstance(signal, dict) else None
+        if not isinstance(date_text, str):
+            return False, "contributing signal has no valid date"
+        try:
+            document_day = date.fromisoformat(date_text)
+        except ValueError:
+            return False, "contributing signal has no valid date"
+        if document_day.isoformat() != date_text:
+            return False, "contributing signal has no valid date"
+        age = (receipt_day - document_day).days
+        if age < 0:
+            return False, "contributing signal date is after the UTC receipt day"
+        if age > freshness_days:
+            expired = True
+
+    return expired, None
+
+
 class AlphaSignalClient:
     """Client for the AlphaSignal financial RAG sentiment API.
 
@@ -203,8 +245,9 @@ class AlphaSignalClient:
         Returns:
             Dict with keys:
                 sentiment_score (float | None): Aggregate score in
-                    [-1.0, 1.0], or None when AlphaSignal returned no score
-                    (no data, stale, fully degraded). None is never
+                    [-1.0, 1.0], or None when unavailable (no data, expired
+                    evidence, full degradation, or invalid freshness metadata).
+                    None is never
                     replaced by 0.0, so missing evidence stays
                     distinguishable from a genuinely neutral reading.
                 confidence (float): Confidence of the most-recent signal
@@ -220,6 +263,8 @@ class AlphaSignalClient:
                     matching the pre-2026-08-15 behaviour for those callers.
                 status (str | None): AlphaSignal's "ok" | "no_data" |
                     "stale" | "degraded", or None on a legacy response that omits it.
+                    Normalised to "stale" if an otherwise scoreable response
+                    has a contributor that expired by receipt.
                 degraded (bool): True if AlphaSignal flags this response as
                     degraded (partial or full extraction failure). False
                     (not just absent) on legacy responses - matches the
@@ -252,6 +297,7 @@ class AlphaSignalClient:
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
                 response = await client.get(url, headers=headers)
+                receipt_day = datetime.now(timezone.utc).date()
                 response.raise_for_status()
                 data = response.json()
         except httpx.TimeoutException as exc:
@@ -266,6 +312,30 @@ class AlphaSignalClient:
         latest_score: Optional[float] = data.get("latest_score")
 
         signals: list[dict] = data.get("signals", [])
+        status = data.get("status")
+        data_available = data.get("data_available", True)
+        degraded = bool(data.get("degraded", False))
+        contract_issue = _detect_contract_issue(data, latest_score)
+        freshness_days = data.get("freshness_days")
+        if (
+            latest_score is not None
+            and freshness_days is not None
+            and contract_issue is None
+            and data_available
+            and status != "no_data"
+            and (not degraded or _has_reliable_partial_score(data, latest_score))
+        ):
+            expired, contract_issue = _check_evidence_freshness(
+                signals, freshness_days, receipt_day
+            )
+            if contract_issue is not None:
+                latest_score = None
+                signals = []
+            elif expired:
+                # The received aggregate still includes the expired evidence.
+                latest_score = None
+                status = "stale"
+
         confidence: float = signals[0]["confidence"] if signals else 0.0
         sources: list[str] = [s["source"] for s in signals]
 
@@ -278,13 +348,13 @@ class AlphaSignalClient:
             "sources": sources,
             "latency_ms": latency_ms,
             "last_document_date": data.get("last_document_date"),
-            "data_available": data.get("data_available", True),
-            "status": data.get("status"),
-            "degraded": bool(data.get("degraded", False)),
+            "data_available": data_available,
+            "status": status,
+            "degraded": degraded,
             "degradation_reason": data.get("degradation_reason"),
             "reliable_chunk_count": data.get("reliable_chunk_count"),
             "total_chunk_count": data.get("total_chunk_count"),
-            "contract_issue": _detect_contract_issue(data, latest_score),
+            "contract_issue": contract_issue,
         }
 
     async def check_identity(self) -> tuple[str, str]:
@@ -365,6 +435,9 @@ class AlphaSignalClient:
         allowed, pred = await self._evaluate(ticker, intended_direction)
         if pred.get("gate_status") in NON_EVALUATING_STATUSES:
             pred = {**pred, "fail_policy": self.fail_policy}
+            for score_key in ("sentiment_score", "latest_score"):
+                if score_key in pred:
+                    pred[score_key] = None
             allowed = self.fail_policy == "open"
             logger.warning(
                 "AlphaSignal gate for %s: %s fail_policy=%s allowed=%s",
@@ -513,8 +586,7 @@ class AlphaSignalClient:
 
         if sentiment.get("status") == "stale":
             logger.info(
-                "AlphaSignal evidence for %s is stale (nothing within its freshness "
-                "window) - not evaluated (stale_bypass)",
+                "AlphaSignal evidence for %s is stale (stale_bypass). Score unavailable.",
                 ticker,
             )
             return True, {**sentiment, "gate_status": GATE_STATUS_STALE_BYPASS}
@@ -525,14 +597,7 @@ class AlphaSignalClient:
             reliable_count = sentiment.get("reliable_chunk_count")
             total_count = sentiment.get("total_chunk_count")
 
-            valid_partial = (
-                reason == "partial_extraction_failure"
-                and reliable_count is not None
-                and reliable_count > 0
-                and raw_score is not None
-            )
-
-            if valid_partial:
+            if _has_reliable_partial_score(sentiment, raw_score):
                 # Established policy (2026-09-11): score the reliable
                 # evidence through the normal threshold/confidence policy,
                 # but tag the result distinctly - never a clean approval.

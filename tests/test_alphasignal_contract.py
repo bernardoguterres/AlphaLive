@@ -8,6 +8,7 @@ All HTTP calls are mocked (httpx.AsyncClient patched) - no network, no real
 AlphaSignal service.
 """
 
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -23,6 +24,7 @@ from alphalive.services.alphasignal_client import (
     GATE_STATUS_PARTIAL_DEGRADED_BLOCK,
     GATE_STATUS_PARTIAL_DEGRADED_BYPASS,
     GATE_STATUS_PARTIAL_DEGRADED_PASS,
+    GATE_STATUS_STALE_BYPASS,
     AlphaSignalClient,
     run_pre_execution_checks,
 )
@@ -143,6 +145,152 @@ async def test_missing_evidence_never_reports_a_numeric_score(data):
     assert sentiment["sentiment_score"] is None
 
 
+@pytest.fixture
+def dated_partial_response(monkeypatch):
+    received_at = datetime(2026, 1, 2, 0, 5, tzinfo=timezone.utc)
+    utc_clock = MagicMock()
+    utc_clock.now.side_effect = lambda tz: received_at.astimezone(tz)
+    monkeypatch.setattr(
+        "alphalive.services.alphasignal_client.datetime", utc_clock, raising=False
+    )
+    today = received_at.date()
+    return {
+        "status": "degraded",
+        "degraded": True,
+        "degradation_reason": "partial_extraction_failure",
+        "latest_score": 0.8,
+        "reliable_chunk_count": 1,
+        "total_chunk_count": 2,
+        "as_of": (today - timedelta(days=2)).isoformat(),
+        "freshness_days": 30,
+        # The newer document failed extraction and did not contribute.
+        "last_document_date": (today - timedelta(days=2)).isoformat(),
+        "signals": [
+            {
+                "date": (today - timedelta(days=32)).isoformat(),
+                "source": "Synthetic filing",
+                "score": 0.8,
+                "confidence": 0.9,
+                "reliable": True,
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("policy,expected_allowed", [("open", True), ("closed", False)])
+async def test_expired_partial_score_uses_entry_fail_policy(
+    dated_partial_response, policy, expected_allowed
+):
+    allowed, sentiment = await _allowed(
+        AlphaSignalClient(fail_policy=policy), dated_partial_response
+    )
+
+    assert sentiment["gate_status"] == GATE_STATUS_STALE_BYPASS
+    assert sentiment["fail_policy"] == policy
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
+    assert sentiment["degraded"] is True
+    assert dated_partial_response["latest_score"] == 0.8
+    assert dated_partial_response["status"] == "degraded"
+    assert allowed is expected_allowed
+
+
+@pytest.mark.parametrize("policy,expected_allowed", [("open", True), ("closed", False)])
+@pytest.mark.parametrize(
+    "overrides,expected_status",
+    [
+        ({"status": "no_data", "degraded": False}, GATE_STATUS_NO_DATA_BYPASS),
+        ({"status": None, "data_available": False}, GATE_STATUS_NO_DATA_BYPASS),
+        ({"reliable_chunk_count": 0}, GATE_STATUS_PARTIAL_DEGRADED_BYPASS),
+        ({"degradation_reason": "unknown"}, GATE_STATUS_PARTIAL_DEGRADED_BYPASS),
+    ],
+    ids=["no-data", "data-unavailable", "zero-reliable-chunks", "unknown-degradation"],
+)
+async def test_expiry_preserves_unusable_response_status(
+    dated_partial_response, overrides, expected_status, policy, expected_allowed
+):
+    response = {**dated_partial_response, **overrides}
+    allowed, sentiment = await _allowed(AlphaSignalClient(fail_policy=policy), response)
+
+    assert allowed is expected_allowed
+    assert sentiment["gate_status"] == expected_status
+    assert sentiment["fail_policy"] == policy
+    assert sentiment["status"] == response["status"]
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
+
+
+@pytest.mark.parametrize("window", [32, None], ids=["inclusive-cutoff", "legacy"])
+async def test_cutoff_and_legacy_partial_scores_remain_evaluable(
+    dated_partial_response, window
+):
+    dated_partial_response["freshness_days"] = window
+    if window is None:
+        del dated_partial_response["freshness_days"]
+        del dated_partial_response["as_of"]
+
+    allowed, sentiment = await _allowed(
+        AlphaSignalClient(fail_policy="closed"), dated_partial_response
+    )
+
+    assert sentiment["gate_status"] == GATE_STATUS_PARTIAL_DEGRADED_PASS
+    assert sentiment["sentiment_score"] == 0.8
+    assert allowed is True
+
+
+async def test_expired_contributor_invalidates_aggregate_with_newer_scored_evidence(
+    dated_partial_response,
+):
+    fresh = {
+        **dated_partial_response["signals"][0],
+        "date": dated_partial_response["as_of"],
+    }
+    dated_partial_response["signals"].insert(0, fresh)
+    dated_partial_response.update(
+        status="ok", degraded=False, degradation_reason=None, reliable_chunk_count=2
+    )
+
+    allowed, sentiment = await _allowed(
+        AlphaSignalClient(fail_policy="closed"), dated_partial_response
+    )
+
+    assert sentiment["gate_status"] == GATE_STATUS_STALE_BYPASS
+    assert sentiment["sentiment_score"] is None
+    assert allowed is False
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("freshness_days", True),
+        ("freshness_days", 30.0),
+        ("freshness_days", -1),
+        ("signals", []),
+        ("signals", {"date": "2026-01-01"}),
+        ("date", None),
+        ("date", "2025-02-30"),
+        ("date", "2026-01-03"),
+    ],
+)
+async def test_invalid_freshness_metadata_is_unavailable(
+    dated_partial_response, field, value
+):
+    if field == "date":
+        dated_partial_response["signals"][0]["date"] = value
+    else:
+        dated_partial_response[field] = value
+
+    allowed, sentiment = await _allowed(
+        AlphaSignalClient(fail_policy="closed"), dated_partial_response
+    )
+
+    assert sentiment["gate_status"] == GATE_STATUS_INVALID_RESPONSE_BYPASS
+    assert sentiment["fail_policy"] == "closed"
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
+    assert allowed is False
+
+
 async def test_data_available_false_without_status_field_fails_open():
     client = AlphaSignalClient()
     allowed, sentiment = await _allowed(
@@ -247,6 +395,8 @@ async def test_partial_degradation_zero_reliable_chunks_fails_open():
     )
     assert allowed is True
     assert sentiment["gate_status"] == GATE_STATUS_PARTIAL_DEGRADED_BYPASS
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
 
 
 async def test_partial_degradation_null_score_fails_open():
@@ -369,6 +519,9 @@ async def test_status_ok_but_data_unavailable_is_invalid():
     assert allowed is True
     assert sentiment["gate_status"] == GATE_STATUS_INVALID_RESPONSE_BYPASS
     assert sentiment["contract_issue"] is not None
+    assert sentiment["status"] == "ok"
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
 
 
 async def test_full_degradation_with_non_null_score_is_invalid():
