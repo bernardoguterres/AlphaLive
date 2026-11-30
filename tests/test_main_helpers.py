@@ -2477,6 +2477,54 @@ def test_warmup_snapshots_and_restores_engine_state(sample_strategy_config):
     engine.restore_state.assert_called_once_with(pre_state)
 
 
+@pytest.mark.parametrize("observed_bar", [False, True], ids=["legacy", "known-bar"])
+def test_startup_warmup_does_not_consume_vwap_cooldown_bar(
+    sample_strategy_dict, observed_bar, tmp_path, monkeypatch
+):
+    from alphalive.state import BotState
+    from alphalive.strategy import indicators
+    from alphalive.strategy.signal_engine import SignalEngine
+    from alphalive.strategy_schema import StrategySchema
+
+    sample_strategy_dict["strategy"].update(
+        name="vwap_reversion", parameters={"cooldown_days": 3}
+    )
+    config = StrategySchema(**sample_strategy_dict)
+    bars = pd.DataFrame(
+        {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1_000},
+        index=pd.date_range("2024-01-01", periods=45, tz=ET),
+    )
+    bars.loc[bars.index[-1], ["high", "close"]] = [104.0, 103.0]
+    saved = {"in_position": True, "vwap_position": 1, "vwap_bars_since_signal": 3}
+    if observed_bar:
+        original = SignalEngine(config)
+        original.restore_state({**saved, "vwap_bars_since_signal": 2})
+        assert original.generate_signal(bars.iloc[:-1])["signal"] == "HOLD"
+        saved = original.get_state()
+
+    state_file = str(tmp_path / "state.json")
+    state = BotState(state_file)
+    state.record_position_open(config.ticker, 1, 100.0)
+    state.save_engine_state(config.ticker, saved)
+    engine = SignalEngine(config)
+    engines = {config.ticker: engine}
+    main_module._restore_engine_states([config], engines, BotState(state_file))
+    before = engine.get_state()
+    assert before["vwap_bars_since_signal"] == 3
+
+    market_data = Mock()
+    market_data.get_latest_bars.return_value = bars
+    notifier = Mock()
+    calculate = Mock(wraps=indicators.add_all_for_strategy)
+    monkeypatch.setattr(indicators, "add_all_for_strategy", calculate)
+    main_module._run_startup_warmup([config], market_data, engines, notifier)
+    assert "Test signal: SELL" in notifier.send_message.call_args.args[0]
+    assert engine.get_state() == before
+    assert engine.generate_signal(bars.copy())["signal"] == "SELL"
+    assert engine.get_state()["vwap_bars_since_signal"] == 0
+    calculate.assert_called_once()
+
+
 def test_exit_close_resets_engine_state():
     """A SL/TP close happens outside the signal engine - the engine must be
     reset to flat and the reset persisted, or it never re-enters."""

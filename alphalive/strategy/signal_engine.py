@@ -110,9 +110,7 @@ class SignalEngine:
         # re-emitted entries every bar and never emitted the VWAP-return exit)
         self._vwap_position: int = 0  # 0=flat, 1=long, -1=short (bookkeeping)
         self._vwap_bars_since_signal: int = 10**9  # large = no cooldown at start
-        self._is_new_bar: bool = True  # set per generate_signal() call
-        self._last_bar_ts: Optional[Any] = None
-        self._last_bar_count: int = 0
+        self._vwap_last_bar_ts: Optional[pd.Timestamp] = None
 
         # ma_crossover re-entry after a protective exit (opt-in via
         # reentry_after_protective_exit). ISO timestamp (ET) of the last
@@ -242,7 +240,7 @@ class SignalEngine:
         think they're flat: they can double-buy and never emit their exit,
         and the greenblatt trailing-stop peak resets to the post-restart price.
         """
-        return {
+        state = {
             "in_position": self._in_position,
             "entry_price": self._entry_price,
             "peak_price": self._peak_price,
@@ -252,6 +250,13 @@ class SignalEngine:
             "protective_exit_ts": self._protective_exit_ts,
             "shadow_position": self._shadow_position,
         }
+        if self.strategy_name == "vwap_reversion":
+            state["vwap_last_bar_ts"] = (
+                self._vwap_last_bar_ts.isoformat()
+                if self._vwap_last_bar_ts is not None
+                else None
+            )
+        return state
 
     def on_protective_exit(self, when: Any, confirmed_flat: bool = True) -> bool:
         """Update the engine after a stop-loss/take-profit/trailing exit.
@@ -314,9 +319,14 @@ class SignalEngine:
         self._peak_price = float(state.get("peak_price", 0.0) or 0.0)
         self._peak_bar_ts = state.get("peak_bar_ts")
         self._vwap_position = int(state.get("vwap_position", 0) or 0)
-        self._vwap_bars_since_signal = int(
-            state.get("vwap_bars_since_signal", 10**9) or 10**9
+        cooldown_count = state.get("vwap_bars_since_signal")
+        self._vwap_bars_since_signal = (
+            10**9 if cooldown_count is None else int(cooldown_count)
         )
+        if self.strategy_name == "vwap_reversion":
+            self._vwap_last_bar_ts = pd.to_datetime(
+                state.get("vwap_last_bar_ts"), utc=True
+            )
         self._protective_exit_ts = state.get("protective_exit_ts")
         self._shadow_position = bool(state.get("shadow_position", False))
         if self._in_position:
@@ -370,14 +380,6 @@ class SignalEngine:
             logger.error(f"Missing required columns: {missing_cols}")
             return self._no_signal(f"Missing columns: {missing_cols}", start_time)
 
-        last_ts = df.index[-1]
-        bar_count = len(df)
-        # Preserve the cooldown clock: a changed timestamp or history length
-        # advances it, while corrections to the same window leave it in place.
-        self._is_new_bar = not (
-            last_ts == self._last_bar_ts and bar_count == self._last_bar_count
-        )
-
         settings = (self.strategy_name, self.params)
         if (
             self._cached_df is not None
@@ -396,9 +398,6 @@ class SignalEngine:
             self._cached_raw_df = raw_snapshot
             self._cached_indicator_settings = settings_snapshot
             self._cached_df = df
-
-        self._last_bar_ts = last_ts
-        self._last_bar_count = bar_count
 
         # Route to strategy-specific logic. The strategy ALWAYS runs first,
         # so its exits are never pre-empted by a live-only entry filter.
@@ -1074,10 +1073,15 @@ class SignalEngine:
 
         rsi_col = f"rsi_{rsi_period}"
 
-        # Advance the bar counter once per new bar (repeat same-bar checks
-        # must not consume cooldown).
-        if self._is_new_bar and self._vwap_bars_since_signal < 10**9:
-            self._vwap_bars_since_signal += 1
+        # Legacy snapshots have no timestamp, so their first observation counts.
+        # History corrections can refresh indicators without advancing the clock.
+        latest_bar_ts = pd.to_datetime(df.index[-1], utc=True)
+        if pd.notna(latest_bar_ts) and (
+            self._vwap_last_bar_ts is None or latest_bar_ts > self._vwap_last_bar_ts
+        ):
+            self._vwap_last_bar_ts = latest_bar_ts
+            if self._vwap_bars_since_signal < 10**9:
+                self._vwap_bars_since_signal += 1
 
         # Check warmup
         vwap = df["vwap"].iloc[-1]
