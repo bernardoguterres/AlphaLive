@@ -224,7 +224,7 @@ class OrderManager:
             }
 
         # 1. RISK CHECK
-        can_trade, reason = self.risk.can_trade(
+        risk_inputs = dict(
             ticker=ticker,
             signal=signal_action,
             account_equity=account_equity,
@@ -232,6 +232,7 @@ class OrderManager:
             total_portfolio_positions=total_portfolio_positions,
             current_bar=current_bar,
         )
+        can_trade, reason = self.risk.can_trade(**risk_inputs)
 
         if not can_trade:
             logger.info(f"Signal BLOCKED for {ticker}: {reason}")
@@ -273,6 +274,13 @@ class OrderManager:
                 )
                 logger.warning(reason)
                 return {"status": "blocked", "reason": reason}
+
+            # Reconciliation can book fills that change entry eligibility.
+            if signal_action == "BUY":
+                can_trade, reason = self.risk.can_trade(**risk_inputs)
+                if not can_trade:
+                    logger.info(f"Signal BLOCKED for {ticker}: {reason}")
+                    return {"status": "blocked", "reason": reason}
 
         # 4. POSITION + SIZE. SELL sells exactly the broker-confirmed held
         # quantity (never a computed size - that could open a short). BUY is

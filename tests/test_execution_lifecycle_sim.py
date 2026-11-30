@@ -765,6 +765,63 @@ def _mutations_seen(sim):
     ]
 
 
+@pytest.mark.parametrize(
+    "final_price,settled_pnl,expected_posts",
+    [(95.0, -465.0, 2), (100.0, -140.0, 3)],
+    ids=["loss-limit-crossed", "entry-still-eligible"],
+)
+def test_buy_checks_risk_after_reconciling_pending_close(
+    sim, tmp_path, final_price, settled_pnl, expected_posts
+):
+    path = tmp_path / "s.json"
+    overrides = {"risk": {"max_daily_loss_pct": 0.3}}
+    om, _, state = build(sim, path, overrides, exclusive=True)
+    assert submit(om, BUY)["status"] == "success"
+    entry_id = last_coid(sim)
+    ctl(sim, "fill", client_order_id=entry_id, qty=100, price=100.0)
+    om.sync_open_intents()
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    close_id = last_coid(sim)
+    ctl(sim, "fill", client_order_id=close_id, qty=35, price=96.0)
+    om.sync_open_intents()
+    state.close()
+
+    om, risk, state = build(sim, path, overrides, exclusive=True)
+    assert risk.daily_pnl == pytest.approx(-140.0)
+    assert ledger_qty(state) == 65.0
+    assert sim.client_ids() == [entry_id, close_id]
+    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
+
+    # The final fill is visible at the broker, but the BUY's own sync must book it.
+    ctl(sim, "fill", client_order_id=close_id, qty=65, price=final_price)
+    equity = om.broker.get_account().equity
+    assert om.broker.get_position("AAPL") is None
+    result = om.execute_signal("AAPL", BUY, 80.0, equity, 0, 0)
+    assert risk.daily_pnl == pytest.approx(settled_pnl)
+    assert ledger_qty(state) == 0.0
+    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * expected_posts
+    assert len(sim.client_ids()) == len(state.list_all_intents()) == expected_posts
+
+    if expected_posts == 3:
+        assert result["status"] == "success" and result["order_status"] == "submitted"
+        (intent,) = state.list_open_intents()
+        assert intent["side"] == "BUY"
+        assert intent["client_order_id"] == last_coid(sim)
+        state.close()
+        return
+
+    assert result["status"] == "blocked" and "Daily loss limit hit" in result["reason"]
+    assert state.list_open_intents() == []
+    state.close()
+
+    om, risk, state = build(sim, path, overrides, exclusive=True)
+    assert risk.daily_pnl == pytest.approx(-465.0)
+    assert om.execute_signal("AAPL", BUY, 80.0, equity, 0, 0) == result
+    assert sim.client_ids() == [entry_id, close_id]
+    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
+    state.close()
+
+
 def test_read_only_transport_blocks_every_broker_mutation(sim, tmp_path, monkeypatch):
     """Even when application logic reaches the broker (dry_run=False here),
     the read-only transport refuses submit/cancel/close before any request
