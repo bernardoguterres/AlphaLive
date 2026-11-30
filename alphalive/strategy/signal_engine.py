@@ -37,6 +37,11 @@ SHADOW_STRATEGIES = frozenset(
 )
 
 
+def ma_crossover_history_bars(params: dict) -> int:
+    """Minimum bars for both SMAs on the latest and previous bar."""
+    return max(params.get("fast_period", 10), params.get("slow_period", 20)) + 1
+
+
 class SignalEngine:
     """
     Generates trading signals based on strategy configuration.
@@ -313,7 +318,11 @@ class SignalEngine:
             logger.warning(
                 "Insufficient data for signal generation (need at least 2 rows)"
             )
-            return self._no_signal("Insufficient data", start_time)
+            return self._no_signal(
+                "Insufficient data",
+                start_time,
+                warmup_complete=self.strategy_name != "ma_crossover",
+            )
 
         # Ensure required columns exist
         required_cols = ["open", "high", "low", "close", "volume"]
@@ -498,16 +507,17 @@ class SignalEngine:
         fast_col = f"sma_{fast_period}"
         slow_col = f"sma_{slow_period}"
 
-        # Check warmup
-        if pd.isna(df[fast_col].iloc[-1]) or pd.isna(df[slow_col].iloc[-1]):
+        fast = df[fast_col]
+        slow = df[slow_col]
+        if fast.tail(2).isna().any() or slow.tail(2).isna().any():
+            min_bars = ma_crossover_history_bars(self.params)
             return self._no_signal(
-                f"Warmup incomplete (need {slow_period} bars)",
+                f"Warmup incomplete (need {min_bars} bars with both SMAs ready "
+                "on the last two)",
                 time.time(),
                 warmup_complete=False,
             )
 
-        fast = df[fast_col]
-        slow = df[slow_col]
         current_price = df["close"].iloc[-1]
 
         prev_fast = fast.shift(1)

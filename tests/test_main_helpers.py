@@ -343,6 +343,88 @@ def _make_ohlcv_df(n=5, base=100.0):
     return pd.DataFrame(rows)
 
 
+@pytest.mark.parametrize("available_bars", [201, 200])
+def test_daily_ma_crossover_requires_previous_slow_sma(
+    sample_strategy_config, available_bars
+):
+    cfg = sample_strategy_config
+    cfg.strategy.parameters.update(fast_period=2, slow_period=200)
+    cfg.execution.bear_market_filter = False
+    engine = main_module.SignalEngine(cfg)
+    bars = pd.DataFrame(
+        {
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": [100.0] * 200 + [101.0],
+            "volume": 1000,
+        },
+        index=pd.bdate_range(end="2025-11-24", periods=201, tz=ET),
+    ).tail(available_bars)
+    market_data = Mock()
+    market_data.get_latest_bars.side_effect = (
+        lambda ticker, timeframe, lookback_bars: bars.tail(lookback_bars)
+    )
+    broker = Mock()
+    bot_state = Mock()
+    order_manager = Mock()
+    order_manager.risk.signal_timeout_seconds = 5
+
+    with (
+        patch.object(
+            engine, "generate_signal", wraps=engine.generate_signal
+        ) as generate,
+        patch.object(main_module, "run_pre_execution_checks", return_value=(False, {})),
+    ):
+        main_module._check_signal_for_strategy(
+            cfg,
+            datetime(2025, 11, 25, 9, 35, tzinfo=ET),
+            set(),
+            {},
+            market_data,
+            {cfg.ticker: engine},
+            {cfg.ticker: order_manager},
+            Mock(),
+            broker,
+            Mock(),
+            Mock(),
+            bot_state,
+        )
+
+    ticker, signal, reason = bot_state.record_signal.call_args.args
+    generate.assert_called_once()
+    assert ticker == cfg.ticker
+    if available_bars == 201:
+        assert signal == "BUY", reason
+        bot_state.mark_daily_eval_done.assert_called_once_with(cfg.ticker, "2025-11-25")
+    else:
+        assert signal == "HOLD"
+        assert "Warmup incomplete" in reason
+        bot_state.mark_daily_eval_done.assert_not_called()
+    assert len(generate.call_args.args[0]) == available_bars
+    market_data.get_latest_bars.assert_called_once_with(
+        ticker=cfg.ticker, timeframe="1Day", lookback_bars=201
+    )
+    broker.get_account.assert_not_called()
+    order_manager.execute_signal.assert_not_called()
+
+
+def test_startup_ma_crossover_requests_maximum_window_plus_previous_bar(
+    sample_strategy_config,
+):
+    cfg = sample_strategy_config
+    cfg.strategy.parameters.update(fast_period=2, slow_period=500)
+    market_data = Mock()
+    engine = Mock()
+    engine.generate_signal.return_value = {"warmup_complete": False}
+
+    main_module._run_startup_warmup([cfg], market_data, {cfg.ticker: engine}, Mock())
+
+    market_data.get_latest_bars.assert_called_once_with(
+        cfg.ticker, "1Day", lookback_bars=501
+    )
+
+
 def test_check_signal_for_strategy_1day_skips_outside_window(sample_strategy_config):
     now_et = datetime(2024, 1, 2, 9, 0, tzinfo=ET)  # before 9:35
     morning_checks_done = set()
@@ -1530,9 +1612,10 @@ def test_sentiment_block_log_distinguishes_missing_evidence(
         "confidence": 0.8,
         "reason": "x",
     }
-    with patch(
-        "alphalive.main.run_pre_execution_checks", return_value=(False, pred)
-    ), caplog.at_level("INFO", logger="alphalive.main"):
+    with (
+        patch("alphalive.main.run_pre_execution_checks", return_value=(False, pred)),
+        caplog.at_level("INFO", logger="alphalive.main"),
+    ):
         main_module._check_signal_for_strategy(
             sample_strategy_config,
             datetime(2024, 1, 2, 9, 40, tzinfo=ET),

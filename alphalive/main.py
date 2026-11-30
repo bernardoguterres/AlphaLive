@@ -40,7 +40,7 @@ from alphalive.state import (
 from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.broker.transport import READ_ONLY_ENV
 from alphalive.data.market_data import MarketDataFetcher, DataStaleError
-from alphalive.strategy.signal_engine import SignalEngine
+from alphalive.strategy.signal_engine import SignalEngine, ma_crossover_history_bars
 from alphalive.execution.risk_manager import RiskManager, GlobalRiskManager
 from alphalive.execution.order_manager import OrderManager
 from alphalive.notifications.telegram_bot import TelegramNotifier
@@ -527,6 +527,14 @@ def _sync_engines_with_ledger(
             bot_state.save_engine_state(ticker, after)
 
 
+def _signal_lookback(strategy_config, default_bars: int) -> int:
+    if strategy_config.strategy.name == "ma_crossover":
+        return max(
+            default_bars, ma_crossover_history_bars(strategy_config.strategy.parameters)
+        )
+    return default_bars
+
+
 def _run_startup_warmup(
     all_strategy_configs: list,
     market_data,
@@ -547,7 +555,9 @@ def _run_startup_warmup(
         logger.info(f"  Warming up {strategy_config.strategy.name} ({ticker})...")
         try:
             df = market_data.get_latest_bars(
-                ticker, strategy_config.timeframe, lookback_bars=250
+                ticker,
+                strategy_config.timeframe,
+                lookback_bars=_signal_lookback(strategy_config, 250),
             )
             # The warmup signal is a throwaway - but generate_signal() mutates
             # stateful strategies (an entry here would flip _in_position without
@@ -767,7 +777,7 @@ def _check_signal_for_strategy(
         df = market_data.get_latest_bars(
             ticker=strat_cfg.ticker,
             timeframe=strat_cfg.timeframe,
-            lookback_bars=200,
+            lookback_bars=_signal_lookback(strat_cfg, 200),
         )
 
         # CRITICAL: Corporate action detection (splits, special dividends).
@@ -841,6 +851,17 @@ def _check_signal_for_strategy(
             )
         except Exception as e:  # display only - never blocks a decision
             logger.debug(f"Could not record last signal: {e}")
+
+        if strat_cfg.strategy.name == "ma_crossover" and not signal_result.get(
+            "warmup_complete", True
+        ):
+            logger.warning(
+                f"Skipping signal check for {strat_cfg.ticker}: {signal_result['reason']}"
+            )
+            _mark_periodic_check_attempted(
+                strat_cfg, now_et, morning_checks_done, bot_state
+            )
+            return
 
         if "indicators" in signal_result:
             indicator_str = " | ".join(
