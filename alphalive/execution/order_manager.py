@@ -616,6 +616,38 @@ class OrderManager:
     # Broker-confirmed fill lifecycle (2026-10 repair)
     # ------------------------------------------------------------------
 
+    def _retain_unbooked_terminal_fill(
+        self,
+        current: Dict[str, Any],
+        mapped: Optional[str],
+        reported_qty: Decimal,
+        broker_order_id: Optional[str],
+    ) -> Optional[str]:
+        """Under the fill lock, keep an intent open while terminal fills are unbooked."""
+        applied_qty = _to_decimal(current.get("filled_qty_applied"))
+        terminal_qty = _to_decimal(current.get("terminal_filled_qty_seen"))
+        if mapped in TERMINAL_INTENT_STATUSES:
+            terminal_qty = max(terminal_qty, reported_qty)
+        if terminal_qty <= applied_qty + QTY_TOLERANCE:
+            return None
+
+        detail = (
+            f"terminal broker report shows {terminal_qty} filled but only "
+            f"{applied_qty} is booked"
+        )
+        if broker_order_id is not None:
+            # Remember the newer cumulative quantity across restarts. An older
+            # report can match the ledger cursor while this fill is still unpriced.
+            self.state.update_submission_intent(
+                current["intent_id"],
+                status=INTENT_UNCERTAIN,
+                broker_order_id=broker_order_id,
+                terminal_filled_qty_seen=float(terminal_qty),
+                not_found_since=None,
+                last_error=detail,
+            )
+        return detail
+
     def _publish_submit_status(
         self,
         intent: Dict[str, Any],
@@ -636,6 +668,10 @@ class OrderManager:
                     status != INTENT_ABANDONED or reported_qty is None
                 ):
                     return current
+                if self._retain_unbooked_terminal_fill(
+                    current, mapped, _to_decimal(reported_qty), broker_order_id
+                ):
+                    return self.state.get_submission_intent(intent_id)
                 if (
                     status == INTENT_UNCERTAIN
                     and current["side"] == "CLOSE"
@@ -1050,6 +1086,11 @@ class OrderManager:
                     and _qty_equal(reported_qty, applied_qty)
                 ):
                     return {"action": "superseded", "detail": "intent no longer open"}
+            elif detail := self._retain_unbooked_terminal_fill(
+                current, mapped, reported_qty, broker_order.id
+            ):
+                logger.warning(f"Reconciliation: intent {intent_id}: {detail}")
+                return {"action": "quarantine", "detail": detail}
             elif (
                 mapped in TERMINAL_INTENT_STATUSES
                 and reported_qty + QTY_TOLERANCE < applied_qty

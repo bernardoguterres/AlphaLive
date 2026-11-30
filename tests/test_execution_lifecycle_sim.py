@@ -356,6 +356,121 @@ def test_restart_while_order_pending_books_fill_once_on_recovery(sim, tmp_path):
     assert ledger_qty(state2) == 100.0
 
 
+@pytest.mark.parametrize(
+    "terminal_status, total_qty", [("filled", 100), ("canceled", 70)]
+)
+def test_restart_retains_unpriced_terminal_fill(
+    sim, tmp_path, terminal_status, total_qty
+):
+    path = tmp_path / "s.json"
+    om, _, state = build(sim, path, exclusive=True)
+    ctl(
+        sim,
+        "fault",
+        path="/v2/orders",
+        method="POST",
+        mode="accept_then_drop",
+        count=1,
+        seconds=3,
+    )
+    submitted = submit(om, BUY)
+    assert submitted["status"] == "success"
+    coid = last_coid(sim)
+    mutations = _mutations_seen(sim)
+    ctl(sim, "fill", client_order_id=coid, qty=40, price=100)
+    om.sync_open_intents()
+    assert ledger_qty(state) == 40
+    state.close()
+
+    restored, _, persisted = build(sim, path, exclusive=True)
+    ctl(sim, "fill", client_order_id=coid, qty=total_qty - 40, price=102)
+    ctl(sim, "status", client_order_id=coid, status=terminal_status)
+    ctl(sim, "report", client_order_id=coid, filled_avg_price=None)
+    [unpriced] = restored.sync_open_intents()
+    assert unpriced["action"] == "quarantine"
+    intent = persisted.get_open_intent("AAPL", "BUY")
+    assert intent["status"] == "uncertain"
+    assert intent["broker_order_id"] == submitted["order_id"]
+    assert intent["client_order_id"] == coid
+    assert intent["filled_qty_applied"] == ledger_qty(persisted) == 40
+    assert intent["filled_value_applied"] == 4000
+    persisted.close()
+
+    # The stale cancellation agrees with the ledger cursor, but predates
+    # the newer terminal quantity. A restart must preserve that evidence.
+    restored, _, persisted = build(sim, path, exclusive=True)
+    ctl(
+        sim,
+        "report",
+        client_order_id=coid,
+        status="canceled",
+        filled_qty=40,
+        filled_avg_price=100,
+    )
+    blocked = submit(restored, SELL)
+    assert blocked["status"] == "blocked"
+    assert "in flight/unresolved" in blocked["reason"]
+    assert persisted.get_open_intent("AAPL", "BUY")["status"] == "uncertain"
+    assert ledger_qty(persisted) == 40
+
+    [complete] = restored.sync_open_intents()
+    expected_status = "filled" if terminal_status == "filled" else "cancelled"
+    assert complete["detail"] == expected_status
+    assert restored.sync_open_intents() == []
+    assert ledger_qty(persisted) == total_qty
+    expected_value = 4000 + (total_qty - 40) * 102
+    assert persisted.get_open_positions()["AAPL"]["entry_price"] == pytest.approx(
+        expected_value / total_qty
+    )
+    assert [fill["delta_qty"] for fill in restored.fill_events] == [total_qty - 40]
+    assert sim.client_ids() == [coid]
+    assert _mutations_seen(sim) == mutations
+    persisted.close()
+
+
+@pytest.mark.parametrize("side", ["BUY", "CLOSE"])
+def test_submit_retains_unpriced_terminal_fill(sim, tmp_path, monkeypatch, side):
+    om, risk, state = build(sim, tmp_path / "s.json")
+    if side == "CLOSE":
+        assert submit(om, BUY)["status"] == "success"
+        ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100)
+        om.sync_open_intents()
+    original = sim.state.create_order
+
+    def fill_before_reply(body):
+        order, error = original(body)
+        if error is None:
+            coid = order["client_order_id"]
+            sim.state.fill(coid, order["qty"], 97)
+            sim.state.report_overrides[coid] = {"filled_avg_price": None}
+        return order, error
+
+    monkeypatch.setattr(sim.state, "create_order", fill_before_reply)
+    close = side == "CLOSE"
+    result = om.close_position("AAPL", "stop loss") if close else submit(om, BUY)
+    assert result["status"] == ("blocked" if close else "success")
+    assert result["fill_status" if close else "order_status"] == "uncertain"
+    assert result["filled_qty"] == 0
+    assert result["filled_price"] is None
+    pending = state.get_open_intent("AAPL", side)
+    assert pending["broker_order_id"] == result["order_id"]
+    assert pending["client_order_id"] == last_coid(sim)
+    assert pending["filled_qty_applied"] == 0
+    assert ledger_qty(state) == (100 if close else 0)
+
+    [complete] = om.sync_open_intents()
+    assert complete["outcome" if close else "action"] == (
+        "success" if close else "filled"
+    )
+    assert om.sync_open_intents() == []
+    assert len(sim.client_ids()) == (2 if close else 1)
+    assert ledger_qty(state) == (0 if close else 100)
+    if close:
+        assert risk.daily_pnl == pytest.approx(-300)
+    else:
+        assert state.get_open_positions()["AAPL"]["entry_price"] == pytest.approx(97)
+
+
 def test_duplicate_and_out_of_order_fill_reports_never_double_count(sim, tmp_path):
     om, rm, state = build(sim, tmp_path / "s.json")
     submit(om, BUY)
@@ -517,8 +632,16 @@ def test_close_position_partial_then_full_books_realised_pnl_once(sim, tmp_path)
     om.sync_open_intents()
     assert ledger_qty(state) == 50.0
     ctl(sim, "fill", client_order_id=coid, qty=50, price=96.0)
+    ctl(sim, "report", client_order_id=coid, filled_avg_price=None)
+    assert om.close_position("AAPL", "stop loss")["status"] == "blocked"
+    pending = state.get_open_intent("AAPL", "CLOSE")
+    assert pending["client_order_id"] == coid
+    assert pending["filled_qty_applied"] == ledger_qty(state) == 50
+    assert rm.daily_pnl == pytest.approx(-150)
+
     om.sync_open_intents()
-    om.sync_open_intents()
+    assert om.sync_open_intents() == []
+    assert len(sim.client_ids()) == 2
     assert ledger_qty(state) == 0.0
     assert rm.daily_pnl == pytest.approx(-350.0)  # 50*-3 + 50*-4, once
     assert rm.consecutive_losses == 1
@@ -1389,6 +1512,7 @@ def test_partial_cancellation_with_current_quantity_is_terminal(sim, tmp_path):
     om.sync_open_intents()
 
     ctl(sim, "status", client_order_id=coid, status="canceled")
+    ctl(sim, "report", client_order_id=coid, filled_avg_price=None)
     om.sync_open_intents()
     assert state.get_open_intent("AAPL", "BUY") is None
     assert state.list_all_intents()[-1]["status"] == "cancelled"
