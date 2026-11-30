@@ -711,10 +711,10 @@ def _mark_periodic_check_done(
     """Mark a 1Day/1Week strategy's periodic check as DEFINITIVELY completed
     for this pass - the evaluation actually reached a decision (HOLD, a
     blocked signal, an order attempt, or a deliberate safety skip like
-    split-detection). Use _mark_periodic_check_attempted instead for a data-
-    fetch failure, evaluation exception, or timeout - those must NOT mark
-    the week complete, so a later retry (same day, or after a restart) can
-    still happen. See "Weekly-key persistence timing" in the 2026-09-11
+    split-detection). Use _mark_periodic_check_attempted for a data-fetch
+    failure, evaluation exception, timeout, or retryable pre-submission
+    failure so the check can be retried after a restart.
+    See "Weekly-key persistence timing" in the 2026-09-11
     pass-3 report for the exact per-outcome policy this encodes.
 
     For 1Week, releases the in-flight claim from try_begin_weekly_eval and
@@ -755,12 +755,10 @@ def _mark_periodic_check_attempted(
     strat_cfg, now_et: datetime, morning_checks_done: set, bot_state
 ) -> None:
     """Mark only the in-memory same-day/same-process guard - used when a
-    1Day/1Week check did NOT reach a decision (data-fetch failure,
-    strategy-evaluation exception, signal-generation timeout). The
-    persisted weekly key is deliberately left untouched so the week can
-    still be retried later today, after a restart, or on a later trading
-    day within the same ISO week - only _mark_periodic_check_done (a
-    genuine completion) earns the durable "done" marker.
+    1Day/1Week check did NOT reach a decision or could not proceed to order
+    submission because required data was unavailable. The durable marker
+    is left untouched so the check can be retried after a restart or on
+    a later trading day within the same ISO week.
     """
     morning_checks_done.add(strat_cfg.ticker)
     if strat_cfg.timeframe == "1Week":
@@ -819,6 +817,19 @@ def _check_signal_for_strategy(
     logger.info("=" * 80)
     logger.info(f"SIGNAL CHECK: {strat_cfg.strategy.name}/{strat_cfg.ticker}")
     logger.info("=" * 80)
+
+    def finish_incomplete_check() -> None:
+        _mark_periodic_check_attempted(
+            strat_cfg, now_et, morning_checks_done, bot_state
+        )
+        try:
+            _sync_engines_with_ledger(
+                {strat_cfg.ticker: signal_engine_map[strat_cfg.ticker]},
+                bot_state,
+                save=False,
+            )
+        except Exception:
+            pass
 
     try:
         df = market_data.get_latest_bars(
@@ -1007,7 +1018,6 @@ def _check_signal_for_strategy(
                     global_can_trade, global_reason = True, "OK"
 
                 if not global_can_trade:
-                    logger.warning(f"Trade blocked (global): {global_reason}")
                     result = {"status": "blocked", "reason": global_reason}
                 else:
                     try:
@@ -1057,6 +1067,12 @@ def _check_signal_for_strategy(
                             f"| confirmed filled {result.get('filled_qty')}"
                         )
                 elif result["status"] == "blocked":
+                    if (
+                        signal_result["signal"] == "BUY"
+                        and global_risk.is_trading_halted()
+                    ):
+                        halt_reason = global_risk.get_global_stats()["halt_reason"]
+                        logger.warning(f"Trade blocked (global): {halt_reason}")
                     logger.warning(f"Trade blocked: {result['reason']}")
                     logger.info(
                         f"Trade decision | Signal: {signal_result['signal']} | "
@@ -1064,23 +1080,16 @@ def _check_signal_for_strategy(
                     )
                 else:
                     logger.error(f"Trade error: {result['reason']}")
+                    if result.get("retryable_before_submission"):
+                        finish_incomplete_check()
+                        return
 
     except DataStaleError as e:
         # A data-fetch/staleness failure is not a completed evaluation -
         # never mark the week/day done, so a later retry can still happen.
         logger.warning(f"Data staleness during signal check: {e}")
         notifier.send_error_alert(f"⚠️ Data staleness on {strat_cfg.ticker}: {str(e)}")
-        _mark_periodic_check_attempted(
-            strat_cfg, now_et, morning_checks_done, bot_state
-        )
-        try:
-            _sync_engines_with_ledger(
-                {strat_cfg.ticker: signal_engine_map[strat_cfg.ticker]},
-                bot_state,
-                save=False,
-            )
-        except Exception:
-            pass
+        finish_incomplete_check()
         return
 
     except Exception as e:
@@ -1092,17 +1101,7 @@ def _check_signal_for_strategy(
         notifier.send_error_alert(
             f"Signal check failed: {strat_cfg.strategy.name}/{strat_cfg.ticker}"
         )
-        _mark_periodic_check_attempted(
-            strat_cfg, now_et, morning_checks_done, bot_state
-        )
-        try:
-            _sync_engines_with_ledger(
-                {strat_cfg.ticker: signal_engine_map[strat_cfg.ticker]},
-                bot_state,
-                save=False,
-            )
-        except Exception:
-            pass
+        finish_incomplete_check()
         return
 
     # Persist engine state (stateful strategies must survive restarts).

@@ -11,6 +11,7 @@ Handles order placement, tracking, and position management with:
 
 import os
 import logging
+from math import isfinite
 from threading import Lock
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, Any, List, Tuple
@@ -21,7 +22,7 @@ from alpaca.common.exceptions import APIError as AlpacaAPIError
 
 from alphalive.broker.base_broker import BaseBroker, OrderError
 from alphalive.broker.transport import BrokerMutationBlocked
-from alphalive.execution.risk_manager import RiskManager
+from alphalive.execution.risk_manager import GlobalRiskManager, RiskManager
 from alphalive.strategy_schema import StrategySchema
 from alphalive.utils.retry import RetryDecision, RetryOutcome, retry_with_backoff
 from alphalive.state import (
@@ -199,7 +200,8 @@ class OrderManager:
             ticker: Ticker symbol
             signal: Signal dict from signal engine
             current_price: Current market price
-            account_equity: Total account equity
+            account_equity: Total account equity, refreshed for BUYs when
+                this decision's reconciliation books a fill
             current_positions_count: Current open positions for this strategy
             total_portfolio_positions: Total positions across all strategies
             current_bar: Current bar index (for cooldown)
@@ -208,6 +210,7 @@ class OrderManager:
             {
                 "status": "success" | "blocked" | "error",
                 "reason": "...",
+                "retryable_before_submission": True (if equity refresh failed),
                 "order_id": "..." (if success),
                 "filled_qty": int,
                 "filled_price": float,
@@ -224,7 +227,7 @@ class OrderManager:
             }
 
         # 1. RISK CHECK
-        can_trade, reason = self.risk.can_trade(
+        risk_inputs = dict(
             ticker=ticker,
             signal=signal_action,
             account_equity=account_equity,
@@ -232,6 +235,7 @@ class OrderManager:
             total_portfolio_positions=total_portfolio_positions,
             current_bar=current_bar,
         )
+        can_trade, reason = self.risk.can_trade(**risk_inputs)
 
         if not can_trade:
             logger.info(f"Signal BLOCKED for {ticker}: {reason}")
@@ -258,6 +262,7 @@ class OrderManager:
         # swallowed a later legitimate BUY by returning an old filled
         # order as a "recovered" success).
         if self.state is not None and not self.dry_run:
+            fill_count = len(self.fill_events)
             self.sync_open_intents()
             still_open = [
                 i for i in self.state.list_open_intents() if i["ticker"] == ticker
@@ -273,6 +278,43 @@ class OrderManager:
                 )
                 logger.warning(reason)
                 return {"status": "blocked", "reason": reason}
+
+            # Reconciliation can book fills that change entry eligibility.
+            if signal_action == "BUY":
+                if len(self.fill_events) != fill_count:
+                    try:
+                        account_equity = self.broker.get_account().equity
+                        if not isfinite(account_equity) or account_equity <= 0:
+                            raise ValueError(
+                                f"Invalid account equity: {account_equity}"
+                            )
+                    except Exception as e:
+                        logger.error(f"Could not refresh equity for BUY {ticker}: {e}")
+                        return {
+                            "status": "error",
+                            "reason": f"Equity refresh failed: {e}",
+                            "retryable_before_submission": True,
+                        }
+                    risk_inputs["account_equity"] = account_equity
+
+                # The main loop's precheck can predate a fill booked above.
+                # Reapply its configured portfolio limit using the same
+                # GlobalRiskManager, which retains the day's starting equity.
+                global_risk = getattr(self.risk, "global_risk", None)
+                if isinstance(global_risk, GlobalRiskManager):
+                    global_allowed, global_reason = global_risk.check_global_daily_loss(
+                        account_equity=account_equity,
+                        max_daily_loss_pct=self.config.risk.max_daily_loss_pct,
+                    )
+                else:
+                    global_allowed, global_reason = True, "OK"
+
+                can_trade, reason = self.risk.can_trade(**risk_inputs)
+                if can_trade and not global_allowed:
+                    can_trade, reason = False, global_reason
+                if not can_trade:
+                    logger.info(f"Signal BLOCKED for {ticker}: {reason}")
+                    return {"status": "blocked", "reason": reason}
 
         # 4. POSITION + SIZE. SELL sells exactly the broker-confirmed held
         # quantity (never a computed size - that could open a short). BUY is
