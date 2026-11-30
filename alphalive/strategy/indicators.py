@@ -59,6 +59,21 @@ def atr_ewm(
     return tr.ewm(alpha=1 / period, adjust=False).mean()
 
 
+def _adx_ewm(high: pd.Series, low: pd.Series, atr: pd.Series, period: int) -> pd.Series:
+    """Match AlphaLab FeatureEngineer._compute_adx using the same EWM ATR."""
+    plus_dm = high.diff()
+    minus_dm = -low.diff()
+    plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0.0)
+    # AlphaLab compares against the filtered plus DM, retaining minus DM on ties.
+    minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0.0)
+
+    alpha = 1 / period
+    plus_di = 100 * (plus_dm.ewm(alpha=alpha, adjust=False).mean() / atr)
+    minus_di = 100 * (minus_dm.ewm(alpha=alpha, adjust=False).mean() / atr)
+    dx = (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan) * 100
+    return dx.ewm(alpha=alpha, adjust=False).mean()
+
+
 def add_bollinger_sample(
     df: pd.DataFrame, period: int = 20, std_dev: float = 2.0
 ) -> pd.DataFrame:
@@ -379,7 +394,7 @@ def _indicators_rsi_mean_reversion(
         bb_std = params.get("bb_std", 2.0)
         df = add_bollinger_sample(df, bb_period, bb_std)
     if params.get("use_adx_filter"):
-        df = add_adx(df, 14)
+        df["adx_14"] = _adx_ewm(df["high"], df["low"], df["atr_14"], 14)
 
     logger.debug(
         f"Added indicators for rsi_mean_reversion: RSI_{period} (Wilder), ATR_14"
