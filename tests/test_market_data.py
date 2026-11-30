@@ -123,6 +123,7 @@ def test_get_latest_bars_from_cache(market_data_fetcher, sample_bars_data):
         "bars": df.tail(200),
         "timestamp": datetime.now(ET),
         "timeframe": "1Day",
+        "lookback_bars": 200,
     }
 
     # Request should hit cache

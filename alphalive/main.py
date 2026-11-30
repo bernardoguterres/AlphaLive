@@ -40,7 +40,7 @@ from alphalive.state import (
 from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.broker.transport import READ_ONLY_ENV
 from alphalive.data.market_data import MarketDataFetcher, DataStaleError
-from alphalive.strategy.signal_engine import SignalEngine, ma_crossover_history_bars
+from alphalive.strategy.signal_engine import SignalEngine, ma_crossover_replay_bars
 from alphalive.execution.risk_manager import RiskManager, GlobalRiskManager
 from alphalive.execution.order_manager import OrderManager
 from alphalive.notifications.telegram_bot import TelegramNotifier
@@ -530,7 +530,7 @@ def _sync_engines_with_ledger(
 def _signal_lookback(strategy_config, default_bars: int) -> int:
     if strategy_config.strategy.name == "ma_crossover":
         return max(
-            default_bars, ma_crossover_history_bars(strategy_config.strategy.parameters)
+            default_bars, ma_crossover_replay_bars(strategy_config.strategy.parameters)
         )
     return default_bars
 

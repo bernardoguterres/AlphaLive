@@ -35,11 +35,19 @@ ET = ZoneInfo("America/New_York")
 SHADOW_STRATEGIES = frozenset(
     {"bollinger_rsi_combo", "trend_adaptive_rsi", "greenblatt_weekly", "vwap_reversion"}
 )
+_MA_CROSSOVER_DEFAULT_COOLDOWN = 5
 
 
 def ma_crossover_history_bars(params: dict) -> int:
     """Minimum bars for both SMAs on the latest and previous bar."""
     return max(params.get("fast_period", 10), params.get("slow_period", 20)) + 1
+
+
+def ma_crossover_replay_bars(params: dict) -> int:
+    """Fetch enough SMA history to detect crosses across the latest cooldown interval."""
+    return ma_crossover_history_bars(params) + params.get(
+        "cooldown_days", _MA_CROSSOVER_DEFAULT_COOLDOWN
+    )
 
 
 class SignalEngine:
@@ -457,14 +465,11 @@ class SignalEngine:
         the raw (unfiltered) signal series computed over the full window the
         caller supplied - no persistent engine state required.
 
-        Ports AlphaLab's BaseStrategy._apply_cooldown() bar-for-bar (audit
-        remediation 2026-08-15, Prompt 2.5 issue 1): a signal at position i is
-        suppressed if it falls within `cooldown` bars of the previous
-        non-suppressed signal. Correctness depends on the caller supplying
-        enough leading history that no cooldown-relevant prior signal falls
-        outside the window - true for this parity harness (full history from
-        bar 0) and true in production (200-250 bar fetches vs. cooldown_days
-        typically 0-20), but not guaranteed for an arbitrarily short window.
+        Ports AlphaLab's entry-only cooldown: a BUY is suppressed within
+        `cooldown` bars of the previous emitted signal. Live fetches include
+        enough SMA history to detect crosses in that interval when available.
+        At the start of a rolling window, a BUY's eligibility can still
+        depend on an earlier signal whose cross is outside the replay window.
         """
         if cooldown <= 0:
             return raw_signal
@@ -502,7 +507,7 @@ class SignalEngine:
         volume_confirmation = self.params.get("volume_confirmation", False)
         volume_avg_period = self.params.get("volume_avg_period", 20)
         min_separation_pct = self.params.get("min_separation_pct", 0.0)
-        cooldown_days = self.params.get("cooldown_days", 5)
+        cooldown_days = self.params.get("cooldown_days", _MA_CROSSOVER_DEFAULT_COOLDOWN)
 
         fast_col = f"sma_{fast_period}"
         slow_col = f"sma_{slow_period}"
