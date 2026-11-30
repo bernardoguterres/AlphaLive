@@ -103,6 +103,60 @@ def run_periodic_check(monkeypatch, cfg, fetcher, engine, now=MORNING):
     return bot_state
 
 
+@pytest.mark.parametrize(
+    "execution_choice,param_choice,env_choice,available,lookback,expected",
+    [
+        pytest.param(True, False, "off", 221, 221, "HOLD", id="execution-on"),
+        pytest.param(False, True, "on", 221, 206, "BUY", id="execution-off"),
+        pytest.param(None, True, "off", 221, 221, "HOLD", id="parameter-on"),
+        pytest.param(None, False, "on", 221, 206, "BUY", id="parameter-off"),
+        pytest.param(None, None, "on", 221, 221, "HOLD", id="env-on"),
+        pytest.param(None, None, "off", 221, 206, "BUY", id="env-off"),
+        pytest.param(None, None, None, 221, 221, "HOLD", id="default-on"),
+        pytest.param(None, None, "invalid", 221, 221, "HOLD", id="invalid-env"),
+        pytest.param(True, None, None, 220, 221, "BUY", id="short-provider"),
+    ],
+)
+def test_periodic_ma_history_for_bear_market_filter(
+    monkeypatch,
+    config,
+    synthetic_feed,
+    execution_choice,
+    param_choice,
+    env_choice,
+    available,
+    lookback,
+    expected,
+):
+    config.strategy.parameters.update(fast_period=2, slow_period=200, cooldown_days=5)
+    if param_choice is not None:
+        config.strategy.parameters["bear_market_filter"] = param_choice
+    config.execution.bear_market_filter = execution_choice
+    if env_choice is None:
+        monkeypatch.delenv("ENABLE_BEAR_MARKET_FILTER", raising=False)
+    else:
+        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", env_choice)
+
+    # A bullish cross on the final bar, with price still below a falling SMA_200.
+    closes = [106.0 - i * 0.01 for i in range(600)] + [95.0, 106.0, 100.0]
+    bars = daily_bars(available, closes[-available:])
+    bars = bars.assign(open=bars.close, high=bars.close + 0.25, low=bars.close - 0.25)
+    fetcher, client = synthetic_feed(config.ticker, bars)
+    fetch = Mock(wraps=fetcher.get_latest_bars)
+    monkeypatch.setattr(fetcher, "get_latest_bars", fetch)
+
+    state = run_periodic_check(monkeypatch, config, fetcher, SignalEngine(config))
+
+    ticker, signal, reason = state.record_signal.call_args.args
+    assert (ticker, signal) == (config.ticker, expected), reason
+    assert ("Bear market filter" in reason) == (expected == "HOLD")
+    state.mark_daily_eval_done.assert_called_once()
+    fetch.assert_called_once_with(
+        ticker=config.ticker, timeframe="1Day", lookback_bars=lookback
+    )
+    client.get_stock_bars.assert_called_once()
+
+
 @pytest.mark.parametrize("slow", [200, 500])
 def test_identical_suffix_with_opposite_known_start_signals_stays_incomplete(
     monkeypatch, config, synthetic_feed, slow

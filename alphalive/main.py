@@ -40,7 +40,12 @@ from alphalive.state import (
 from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.broker.transport import READ_ONLY_ENV
 from alphalive.data.market_data import MarketDataFetcher, DataStaleError
-from alphalive.strategy.signal_engine import SignalEngine, ma_crossover_replay_bars
+from alphalive.strategy.signal_engine import (
+    SMA_200_BEAR_FILTER_MIN_BARS,
+    SignalEngine,
+    bear_market_filter_enabled,
+    ma_crossover_replay_bars,
+)
 from alphalive.execution.risk_manager import RiskManager, GlobalRiskManager
 from alphalive.execution.order_manager import OrderManager
 from alphalive.notifications.telegram_bot import TelegramNotifier
@@ -528,11 +533,14 @@ def _sync_engines_with_ledger(
 
 
 def _signal_lookback(strategy_config, default_bars: int) -> int:
-    if strategy_config.strategy.name == "ma_crossover":
-        return max(
-            default_bars, ma_crossover_replay_bars(strategy_config.strategy.parameters)
-        )
-    return default_bars
+    if strategy_config.strategy.name != "ma_crossover":
+        return default_bars
+
+    params = strategy_config.strategy.parameters
+    lookback = max(default_bars, ma_crossover_replay_bars(params))
+    if bear_market_filter_enabled(getattr(strategy_config, "execution", None), params):
+        lookback = max(lookback, SMA_200_BEAR_FILTER_MIN_BARS)
+    return lookback
 
 
 def _evaluate_runtime_signal(strategy_config, market_data, df, generate_signal):

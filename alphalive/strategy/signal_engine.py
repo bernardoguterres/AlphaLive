@@ -36,6 +36,7 @@ SHADOW_STRATEGIES = frozenset(
     {"bollinger_rsi_combo", "trend_adaptive_rsi", "greenblatt_weekly", "vwap_reversion"}
 )
 _MA_CROSSOVER_DEFAULT_COOLDOWN = 5
+SMA_200_BEAR_FILTER_MIN_BARS = 221
 
 
 def ma_crossover_history_bars(params: dict) -> int:
@@ -48,6 +49,30 @@ def ma_crossover_replay_bars(params: dict) -> int:
     return ma_crossover_history_bars(params) + params.get(
         "cooldown_days", _MA_CROSSOVER_DEFAULT_COOLDOWN
     )
+
+
+def bear_market_filter_enabled(execution, params) -> bool:
+    """Resolve the execution override, legacy strategy parameter, and environment."""
+    choice = getattr(execution, "bear_market_filter", None)
+    if choice is None and isinstance(execution, dict):
+        choice = execution.get("bear_market_filter")
+    if choice is None:
+        if hasattr(params, "get"):
+            choice = params.get("bear_market_filter")
+        else:
+            choice = getattr(params, "bear_market_filter", None)
+    if choice is not None:
+        return bool(choice)
+
+    try:
+        return parse_bool_env(
+            os.environ.get("ENABLE_BEAR_MARKET_FILTER"),
+            var_name="ENABLE_BEAR_MARKET_FILTER",
+            default=True,
+        )
+    except ValueError:
+        # Preserve the default-on behavior for malformed legacy settings.
+        return True
 
 
 class SignalEngine:
@@ -1540,45 +1565,10 @@ class SignalEngine:
 
         Returns False if insufficient data so the filter never blocks during warmup.
         """
-        # Env toggle (default ON). MASTER_PLAN documented this toggle since
-        # 2026-05 but it was never implemented - the filter was always-on.
-        # Parity tests also need it off: the filter is a deliberate
-        # AlphaLive-only overlay, not part of the shared signal logic.
-        #
-        # Uses the shared parse_bool_env rather than an ad-hoc string check
-        # (was `.lower() in ("false", "0", "no")`, missed in the earlier
-        # boolean-env-parsing consolidation since it doesn't match the
-        # os.getenv(...) == "true" shape that pass was grepped for). Unlike
-        # that consolidation's other call sites, a malformed value here must
-        # NOT raise - this check runs outside generate_signal's try/except
-        # (see the "Route to strategy-specific logic" block above), so an
-        # uncaught ValueError would crash signal generation entirely. Fail
-        # toward the filter staying ON (the protective direction, and what
-        # the old code already did for any unrecognized value) instead.
-        cfg_filter = None
-        if hasattr(self, "config") and hasattr(self.config, "execution"):
-            cfg_filter = getattr(self.config.execution, "bear_market_filter", None)
-            if cfg_filter is None and isinstance(self.config.execution, dict):
-                cfg_filter = self.config.execution.get("bear_market_filter", None)
-        if cfg_filter is None and hasattr(self, "params"):
-            if isinstance(self.params, dict) or hasattr(self.params, "get"):
-                cfg_filter = self.params.get("bear_market_filter", None)
-            else:
-                cfg_filter = getattr(self.params, "bear_market_filter", None)
-        if cfg_filter is not None:
-            if not cfg_filter:
-                return False
-        else:
-            try:
-                filter_enabled = parse_bool_env(
-                    os.environ.get("ENABLE_BEAR_MARKET_FILTER"),
-                    var_name="ENABLE_BEAR_MARKET_FILTER",
-                    default=True,
-                )
-            except ValueError:
-                filter_enabled = True
-            if not filter_enabled:
-                return False
+        if not bear_market_filter_enabled(
+            getattr(self.config, "execution", None), self.params
+        ):
+            return False
 
         # Weekly strategies use slow_sma as the trend filter equivalent of SMA_200
         if self.strategy_name == "greenblatt_weekly":
@@ -1598,7 +1588,7 @@ class SignalEngine:
             return bool(price_below and (sma_now < sma_prev))
 
         # Daily strategies: standard SMA_200 filter
-        if "sma_200" not in df.columns or len(df) < 221:
+        if "sma_200" not in df.columns or len(df) < SMA_200_BEAR_FILTER_MIN_BARS:
             return False
 
         sma_now = df["sma_200"].iloc[-1]
