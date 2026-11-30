@@ -210,6 +210,7 @@ class OrderManager:
             {
                 "status": "success" | "blocked" | "error",
                 "reason": "...",
+                "retryable_before_submission": True (if equity refresh failed),
                 "order_id": "..." (if success),
                 "filled_qty": int,
                 "filled_price": float,
@@ -292,6 +293,7 @@ class OrderManager:
                         return {
                             "status": "error",
                             "reason": f"Equity refresh failed: {e}",
+                            "retryable_before_submission": True,
                         }
                     risk_inputs["account_equity"] = account_equity
 
