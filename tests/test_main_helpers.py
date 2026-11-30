@@ -343,23 +343,25 @@ def _make_ohlcv_df(n=5, base=100.0):
     return pd.DataFrame(rows)
 
 
-@pytest.mark.parametrize("available_bars", [201, 200])
+@pytest.mark.parametrize("slow_period", [200, 500])
+@pytest.mark.parametrize("has_previous_sma", [True, False])
 def test_daily_ma_crossover_requires_previous_slow_sma(
-    sample_strategy_config, available_bars
+    sample_strategy_config, slow_period, has_previous_sma
 ):
     cfg = sample_strategy_config
-    cfg.strategy.parameters.update(fast_period=2, slow_period=200)
+    cfg.strategy.parameters.update(fast_period=2, slow_period=slow_period)
     cfg.execution.bear_market_filter = False
     engine = main_module.SignalEngine(cfg)
+    available_bars = slow_period + int(has_previous_sma)
     bars = pd.DataFrame(
         {
             "open": 100.0,
             "high": 101.0,
             "low": 99.0,
-            "close": [100.0] * 200 + [101.0],
+            "close": [100.0] * slow_period + [101.0],
             "volume": 1000,
         },
-        index=pd.bdate_range(end="2025-11-24", periods=201, tz=ET),
+        index=pd.bdate_range(end="2025-11-24", periods=slow_period + 1, tz=ET),
     ).tail(available_bars)
     market_data = Mock()
     market_data.get_latest_bars.side_effect = (
@@ -394,7 +396,7 @@ def test_daily_ma_crossover_requires_previous_slow_sma(
     ticker, signal, reason = bot_state.record_signal.call_args.args
     generate.assert_called_once()
     assert ticker == cfg.ticker
-    if available_bars == 201:
+    if has_previous_sma:
         assert signal == "BUY", reason
         bot_state.mark_daily_eval_done.assert_called_once_with(cfg.ticker, "2025-11-25")
     else:
@@ -403,17 +405,22 @@ def test_daily_ma_crossover_requires_previous_slow_sma(
         bot_state.mark_daily_eval_done.assert_not_called()
     assert len(generate.call_args.args[0]) == available_bars
     market_data.get_latest_bars.assert_called_once_with(
-        ticker=cfg.ticker, timeframe="1Day", lookback_bars=201
+        ticker=cfg.ticker, timeframe="1Day", lookback_bars=slow_period + 6
     )
     broker.get_account.assert_not_called()
     order_manager.execute_signal.assert_not_called()
 
 
-def test_startup_ma_crossover_requests_maximum_window_plus_previous_bar(
-    sample_strategy_config,
+@pytest.mark.parametrize(
+    "slow_period,cooldown,lookback", [(20, 5, 250), (500, 0, 501), (500, 5, 506)]
+)
+def test_startup_ma_crossover_requests_history_with_cooldown(
+    sample_strategy_config, slow_period, cooldown, lookback
 ):
     cfg = sample_strategy_config
-    cfg.strategy.parameters.update(fast_period=2, slow_period=500)
+    cfg.strategy.parameters.update(
+        fast_period=2, slow_period=slow_period, cooldown_days=cooldown
+    )
     market_data = Mock()
     engine = Mock()
     engine.generate_signal.return_value = {"warmup_complete": False}
@@ -421,7 +428,7 @@ def test_startup_ma_crossover_requests_maximum_window_plus_previous_bar(
     main_module._run_startup_warmup([cfg], market_data, {cfg.ticker: engine}, Mock())
 
     market_data.get_latest_bars.assert_called_once_with(
-        cfg.ticker, "1Day", lookback_bars=501
+        cfg.ticker, "1Day", lookback_bars=lookback
     )
 
 
