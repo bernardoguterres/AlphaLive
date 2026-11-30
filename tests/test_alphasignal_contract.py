@@ -195,6 +195,31 @@ async def test_expired_partial_score_uses_entry_fail_policy(
     assert allowed is expected_allowed
 
 
+@pytest.mark.parametrize("policy,expected_allowed", [("open", True), ("closed", False)])
+@pytest.mark.parametrize(
+    "overrides,expected_status",
+    [
+        ({"status": "no_data", "degraded": False}, GATE_STATUS_NO_DATA_BYPASS),
+        ({"status": None, "data_available": False}, GATE_STATUS_NO_DATA_BYPASS),
+        ({"reliable_chunk_count": 0}, GATE_STATUS_PARTIAL_DEGRADED_BYPASS),
+        ({"degradation_reason": "unknown"}, GATE_STATUS_PARTIAL_DEGRADED_BYPASS),
+    ],
+    ids=["no-data", "data-unavailable", "zero-reliable-chunks", "unknown-degradation"],
+)
+async def test_expiry_preserves_unusable_response_status(
+    dated_partial_response, overrides, expected_status, policy, expected_allowed
+):
+    response = {**dated_partial_response, **overrides}
+    allowed, sentiment = await _allowed(AlphaSignalClient(fail_policy=policy), response)
+
+    assert allowed is expected_allowed
+    assert sentiment["gate_status"] == expected_status
+    assert sentiment["fail_policy"] == policy
+    assert sentiment["status"] == response["status"]
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
+
+
 @pytest.mark.parametrize("window", [32, None], ids=["inclusive-cutoff", "legacy"])
 async def test_cutoff_and_legacy_partial_scores_remain_evaluable(
     dated_partial_response, window
@@ -370,6 +395,8 @@ async def test_partial_degradation_zero_reliable_chunks_fails_open():
     )
     assert allowed is True
     assert sentiment["gate_status"] == GATE_STATUS_PARTIAL_DEGRADED_BYPASS
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
 
 
 async def test_partial_degradation_null_score_fails_open():
@@ -492,6 +519,9 @@ async def test_status_ok_but_data_unavailable_is_invalid():
     assert allowed is True
     assert sentiment["gate_status"] == GATE_STATUS_INVALID_RESPONSE_BYPASS
     assert sentiment["contract_issue"] is not None
+    assert sentiment["status"] == "ok"
+    assert sentiment["sentiment_score"] is None
+    assert sentiment["latest_score"] is None
 
 
 async def test_full_degradation_with_non_null_score_is_invalid():

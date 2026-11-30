@@ -146,6 +146,16 @@ def _detect_contract_issue(data: dict, latest_score: Optional[float]) -> Optiona
     return None
 
 
+def _has_reliable_partial_score(data: dict, latest_score: Optional[float]) -> bool:
+    reliable_count = data.get("reliable_chunk_count")
+    return (
+        data.get("degradation_reason") == "partial_extraction_failure"
+        and reliable_count is not None
+        and reliable_count > 0
+        and latest_score is not None
+    )
+
+
 def _check_evidence_freshness(
     signals: object, freshness_days: object, receipt_day: date
 ) -> tuple[bool, str | None]:
@@ -253,7 +263,8 @@ class AlphaSignalClient:
                     matching the pre-2026-08-15 behaviour for those callers.
                 status (str | None): AlphaSignal's "ok" | "no_data" |
                     "stale" | "degraded", or None on a legacy response that omits it.
-                    Normalised to "stale" if any contributor expired by receipt.
+                    Normalised to "stale" if an otherwise scoreable response
+                    has a contributor that expired by receipt.
                 degraded (bool): True if AlphaSignal flags this response as
                     degraded (partial or full extraction failure). False
                     (not just absent) on legacy responses - matches the
@@ -302,12 +313,17 @@ class AlphaSignalClient:
 
         signals: list[dict] = data.get("signals", [])
         status = data.get("status")
+        data_available = data.get("data_available", True)
+        degraded = bool(data.get("degraded", False))
         contract_issue = _detect_contract_issue(data, latest_score)
         freshness_days = data.get("freshness_days")
         if (
             latest_score is not None
             and freshness_days is not None
             and contract_issue is None
+            and data_available
+            and status != "no_data"
+            and (not degraded or _has_reliable_partial_score(data, latest_score))
         ):
             expired, contract_issue = _check_evidence_freshness(
                 signals, freshness_days, receipt_day
@@ -332,9 +348,9 @@ class AlphaSignalClient:
             "sources": sources,
             "latency_ms": latency_ms,
             "last_document_date": data.get("last_document_date"),
-            "data_available": data.get("data_available", True),
+            "data_available": data_available,
             "status": status,
-            "degraded": bool(data.get("degraded", False)),
+            "degraded": degraded,
             "degradation_reason": data.get("degradation_reason"),
             "reliable_chunk_count": data.get("reliable_chunk_count"),
             "total_chunk_count": data.get("total_chunk_count"),
@@ -419,6 +435,9 @@ class AlphaSignalClient:
         allowed, pred = await self._evaluate(ticker, intended_direction)
         if pred.get("gate_status") in NON_EVALUATING_STATUSES:
             pred = {**pred, "fail_policy": self.fail_policy}
+            for score_key in ("sentiment_score", "latest_score"):
+                if score_key in pred:
+                    pred[score_key] = None
             allowed = self.fail_policy == "open"
             logger.warning(
                 "AlphaSignal gate for %s: %s fail_policy=%s allowed=%s",
@@ -578,14 +597,7 @@ class AlphaSignalClient:
             reliable_count = sentiment.get("reliable_chunk_count")
             total_count = sentiment.get("total_chunk_count")
 
-            valid_partial = (
-                reason == "partial_extraction_failure"
-                and reliable_count is not None
-                and reliable_count > 0
-                and raw_score is not None
-            )
-
-            if valid_partial:
+            if _has_reliable_partial_score(sentiment, raw_score):
                 # Established policy (2026-09-11): score the reliable
                 # evidence through the normal threshold/confidence policy,
                 # but tag the result distinctly - never a clean approval.
