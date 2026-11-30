@@ -283,6 +283,24 @@ def test_empty_dataframe_doesnt_crash():
         pytest.fail(f"add_rsi crashed on empty DataFrame: {e}")
 
 
+def test_rsi_mean_reversion_adx_retains_minus_dm_on_positive_tie():
+    bars = pd.DataFrame(
+        {
+            "high": [100.0, 101.0, 102.0],
+            "low": [98.0, 97.0, 97.0],
+            "close": [99.0, 99.0, 99.0],
+        }
+    )
+    result = add_all_for_strategy(bars, "rsi_mean_reversion", {"use_adx_filter": True})
+    adx = result["adx_14"]
+
+    assert pd.isna(adx.iloc[0])
+    # AlphaLab retains only minus DM on the tie. The next bar has only
+    # plus DM, so its smoothed +/- DM ratio is 14:13 and its DX is 100/27.
+    assert adx.iloc[1] == pytest.approx(100.0)
+    assert adx.iloc[2] == pytest.approx(100.0 * (13 + 1 / 27) / 14)
+
+
 def test_rsi_ewm_and_atr_ewm_match_independent_hand_computation():
     """Golden values computed by hand from the recursive definitions
     (alpha = 1/period, adjust=False, seeded at the first observation)."""
