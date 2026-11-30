@@ -20,7 +20,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from alphalive.execution.order_manager import OrderManager
-from alphalive.broker.base_broker import Order, BrokerError
+from alphalive.broker.base_broker import Account, Order, BrokerError
 from alphalive.state import (
     BotState,
     INTENT_ABANDONED,
@@ -83,6 +83,18 @@ class FakeBroker:
         if self.lookup_side_effect is not None:
             return self.lookup_side_effect(client_order_id)
         return self.orders_by_client_id.get(client_order_id)
+
+    def get_account(self):
+        return Account(
+            equity=100_000.0,
+            cash=99_000.0,
+            buying_power=99_000.0,
+            portfolio_value=100_000.0,
+            long_market_value=1_000.0,
+            short_market_value=0.0,
+            daytrade_count=0,
+            pattern_day_trader=False,
+        )
 
     def get_position(self, symbol):
         return self.position
