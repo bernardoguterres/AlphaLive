@@ -272,7 +272,58 @@ def test_vwap_history_extension_cannot_unlock_exit(sample_strategy_dict):
     assert engine.generate_signal(bars)["signal"] == "SELL"
 
 
-def test_vwap_restart_preserves_zero_cooldown_for_corrected_bar(sample_strategy_dict):
+def test_vwap_flat_stays_flat_on_overbought_and_return(sample_strategy_dict):
+    sample_strategy_dict["timeframe"] = "15Min"
+    engine = _make_engine(
+        sample_strategy_dict,
+        "vwap_reversion",
+        {"vwap_period": 5, "rsi_period": 5, "overbought": 75, "cooldown_days": 0},
+    )
+    bars = _bars_from_prices([100.0] * 20 + [115.0, 100.0])
+    bars.index = pd.date_range("2024-01-02T14:30Z", periods=len(bars), freq="15min")
+
+    high = engine.generate_signal(bars.iloc[:-1])
+    assert high["indicators"]["price"] > high["indicators"]["upper_band"]
+    assert high["indicators"]["rsi_5"] > 75
+    assert high["signal"] == "HOLD"
+    assert engine.generate_signal(bars)["signal"] == "HOLD"
+    state = engine.get_state()
+    assert state["vwap_position"] == 0
+    assert state["in_position"] is False
+    assert state["vwap_bars_since_signal"] == 10**9
+
+
+def test_vwap_restore_state_discards_legacy_short(sample_strategy_dict):
+    engine = _make_engine(sample_strategy_dict, "vwap_reversion")
+    snapshot = {
+        "in_position": True,
+        "vwap_position": -1,
+        "vwap_bars_since_signal": 0,
+        "vwap_last_bar_ts": "2024-01-02T19:30:00+00:00",
+        "shadow_position": True,
+        "entry_price": 115.0,
+        "peak_price": 115.0,
+        "peak_bar_ts": "2024-01-02",
+        "protective_exit_ts": "2024-01-02T10:00:00-05:00",
+    }
+    engine.restore_state(snapshot)
+
+    assert engine.get_state() == {
+        **snapshot,
+        "in_position": False,
+        "vwap_position": 0,
+        "vwap_bars_since_signal": 10**9,
+        "shadow_position": False,
+        "entry_price": 0.0,
+        "peak_price": 0.0,
+        "peak_bar_ts": None,
+    }
+
+
+@pytest.mark.parametrize("protective_exit", [False, True], ids=["long", "shadow-long"])
+def test_vwap_restart_preserves_zero_cooldown_for_corrected_bar(
+    sample_strategy_dict, protective_exit
+):
     params = {
         "vwap_period": 12,
         "rsi_period": 8,
@@ -286,6 +337,8 @@ def test_vwap_restart_preserves_zero_cooldown_for_corrected_bar(sample_strategy_
     )
     entry_bars = bars.iloc[:-2]
     assert engine.generate_signal(entry_bars)["signal"] == "BUY"
+    if protective_exit:
+        assert engine.on_protective_exit(entry_bars.index[-1]) is True
     snapshot = json.loads(json.dumps(engine.get_state()))
 
     restarted = SignalEngine(engine.config)
@@ -299,7 +352,11 @@ def test_vwap_restart_preserves_zero_cooldown_for_corrected_bar(sample_strategy_
     assert pd.Timestamp(snapshot["vwap_last_bar_ts"]) == entry_bars.index[-1]
     assert restarted.generate_signal(bars.iloc[:-1])["signal"] == "HOLD"
     assert restarted.get_state()["vwap_bars_since_signal"] == 1
-    assert restarted.generate_signal(bars)["signal"] == "SELL"
+    exit_result = restarted.generate_signal(bars)
+    assert exit_result["signal"] == ("HOLD" if protective_exit else "SELL")
+    assert exit_result.get("shadow_exit", False) is protective_exit
+    assert restarted.get_state()["shadow_position"] is False
+    assert restarted.get_state()["vwap_bars_since_signal"] == 0
 
 
 @pytest.mark.parametrize(

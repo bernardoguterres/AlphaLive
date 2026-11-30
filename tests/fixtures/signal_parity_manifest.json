@@ -144,6 +144,7 @@
       "exportable_daily": true
     },
     "vwap_reversion": {
+      "alphalab_commit": "7cbcd94",
       "alphalab_params": {
         "vwap_period": 15,
         "deviation_threshold": 1.8,

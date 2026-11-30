@@ -170,6 +170,7 @@ class VWAPReversionStrategyParams(BaseModel):
     deviation_threshold: float = Field(default=2.0, ge=0.5, le=5.0)
     rsi_period: int = Field(default=14, ge=5, le=30)
     oversold: int = Field(default=30, ge=10, le=40)
+    # Retained for compatibility with older exported configs.
     overbought: int = Field(default=70, ge=60, le=90)
     cooldown_days: int = Field(default=3, ge=0, le=100)
 
