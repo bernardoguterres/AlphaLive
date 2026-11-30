@@ -6,6 +6,7 @@ Tests for alphalive/strategy/signal_engine.py - signal generation for all 5 stra
 
 import json
 from datetime import datetime
+from math import sin
 from unittest.mock import Mock
 
 import pandas as pd
@@ -228,24 +229,86 @@ def test_same_bar_correction_refreshes_indicators_without_advancing_cooldown(
 
 
 @pytest.mark.parametrize(
-    "extend_history", [False, True], ids=["new-bar", "longer-history"]
+    ("initial_slice", "updated_slice", "expected_count"),
+    [
+        pytest.param(slice(None, -1), slice(1, None), 3, id="new-bar"),
+        pytest.param(slice(1, None), slice(None), 2, id="longer-history"),
+        pytest.param(slice(1, None), slice(None, -1), 2, id="older-bar"),
+    ],
 )
-def test_vwap_cooldown_advances_on_timestamp_or_length_change(
-    vwap_engine_in_cooldown, extend_history, monkeypatch
+def test_vwap_cooldown_advances_only_on_newer_completed_timestamp(
+    vwap_engine_in_cooldown, initial_slice, updated_slice, expected_count, monkeypatch
 ):
     calculate = Mock(wraps=indicators.add_all_for_strategy)
     monkeypatch.setattr(indicators, "add_all_for_strategy", calculate)
     engine = vwap_engine_in_cooldown
     bars = _bars_from_prices(range(100, 141))
-    initial = bars.iloc[1:] if extend_history else bars.iloc[:-1]
-    updated = bars if extend_history else bars.iloc[1:]
+    initial = bars.iloc[initial_slice]
+    updated = bars.iloc[updated_slice]
 
     assert engine.generate_signal(initial)["reason"].startswith("Cooldown: 2/3")
     next_result = engine.generate_signal(updated)
-    assert next_result["reason"].startswith("Cooldown: 3/3")
+    assert next_result["reason"].startswith(f"Cooldown: {expected_count}/3")
     assert next_result["indicators"]["price"] == updated["close"].iloc[-1]
     assert engine.generate_signal(updated.copy())["reason"] == next_result["reason"]
     assert calculate.call_count == 2
+    assert engine.generate_signal(initial)["reason"] == next_result["reason"]
+
+
+def test_vwap_history_extension_cannot_unlock_exit(sample_strategy_dict):
+    engine = _make_engine(sample_strategy_dict, "vwap_reversion", {"cooldown_days": 3})
+    engine.restore_state(
+        {"vwap_position": 1, "in_position": True, "vwap_bars_since_signal": 2}
+    )
+    bars = _bars_from_prices([100.0] * 45 + [103.0, 103.0])
+    same_bar = bars.iloc[:-1]
+
+    first = engine.generate_signal(same_bar.iloc[1:])
+    assert first["signal"] == "HOLD"
+    assert first["indicators"]["price"] > first["indicators"]["vwap"]
+    assert engine.get_state()["vwap_bars_since_signal"] == 3
+    assert engine.generate_signal(same_bar)["signal"] == "HOLD"
+    assert engine.get_state()["vwap_bars_since_signal"] == 3
+    assert engine.generate_signal(bars)["signal"] == "SELL"
+
+
+def test_vwap_restart_preserves_zero_cooldown_for_corrected_bar(sample_strategy_dict):
+    params = {
+        "vwap_period": 12,
+        "rsi_period": 8,
+        "deviation_threshold": 1.5,
+        "cooldown_days": 1,
+    }
+    sample_strategy_dict["execution"]["bear_market_filter"] = False
+    engine = _make_engine(sample_strategy_dict, "vwap_reversion", params)
+    bars = _bars_from_prices(
+        [100 + sin(i) * 0.4 for i in range(49)] + [93.0, 103.0, 103.0]
+    )
+    entry_bars = bars.iloc[:-2]
+    assert engine.generate_signal(entry_bars)["signal"] == "BUY"
+    snapshot = json.loads(json.dumps(engine.get_state()))
+
+    restarted = SignalEngine(engine.config)
+    restarted.restore_state(snapshot)
+    corrected = entry_bars.copy()
+    corrected.loc[corrected.index[-1], "close"] = 103.0
+    result = restarted.generate_signal(corrected)
+    assert result["indicators"]["price"] == 103.0
+    assert result["signal"] == "HOLD"
+    assert restarted.get_state() == snapshot
+    assert pd.Timestamp(snapshot["vwap_last_bar_ts"]) == entry_bars.index[-1]
+    assert restarted.generate_signal(bars.iloc[:-1])["signal"] == "HOLD"
+    assert restarted.get_state()["vwap_bars_since_signal"] == 1
+    assert restarted.generate_signal(bars)["signal"] == "SELL"
+
+
+@pytest.mark.parametrize(
+    "state", [{"in_position": True}, {"vwap_bars_since_signal": None}]
+)
+def test_vwap_missing_or_null_cooldown_uses_sentinel(sample_strategy_dict, state):
+    engine = _make_engine(sample_strategy_dict, "vwap_reversion")
+    engine.restore_state(state)
+    assert engine.get_state()["vwap_bars_since_signal"] == 10**9
 
 
 def test_indicator_parameter_change_refreshes_same_bar_without_advancing_cooldown(
