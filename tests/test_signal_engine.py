@@ -4,10 +4,15 @@ Test Signal Generation Engine
 Tests for alphalive/strategy/signal_engine.py - signal generation for all 5 strategies.
 """
 
-import pandas as pd
 from datetime import datetime
+from unittest.mock import Mock
 
+import pandas as pd
+import pytest
+
+from alphalive.strategy import indicators
 from alphalive.strategy.signal_engine import SignalEngine
+from alphalive.strategy_schema import StrategySchema
 
 
 def test_ma_crossover_buy_signal_on_golden_cross(
@@ -142,6 +147,118 @@ def _bars_from_prices(prices, volumes=None, start="2024-01-01"):
         start=start, periods=len(prices), freq="D", tz="America/New_York"
     )
     return df
+
+
+@pytest.mark.parametrize("row", [0, -1], ids=["warmup-history", "last-bar"])
+def test_indicator_cache_detects_in_place_close_correction(sample_strategy_dict, row):
+    sample_strategy_dict["strategy"]["parameters"] = {
+        "fast_period": 2,
+        "slow_period": 500,
+    }
+    sample_strategy_dict["execution"]["bear_market_filter"] = False
+    engine = SignalEngine(StrategySchema(**sample_strategy_dict))
+    bars = _bars_from_prices([100.0] * 500 + [101.0])
+    close = bars.columns.get_loc("close")
+    original = bars.iat[row, close]
+    bars.iat[row, close] = float("nan") if row == 0 else 100.0
+    initial = engine.generate_signal(bars)
+    assert initial["signal"] == "HOLD"
+    assert initial["warmup_complete"] is (row == -1)
+
+    bars.iat[row, close] = original
+    repaired = engine.generate_signal(bars)
+    assert repaired["warmup_complete"] is True
+    assert repaired["signal"] == "BUY"
+
+
+def test_indicator_cache_detects_last_bar_volume_correction(sample_strategy_dict):
+    sample_strategy_dict["strategy"]["parameters"] = {
+        "fast_period": 2,
+        "slow_period": 20,
+        "volume_confirmation": True,
+    }
+    engine = SignalEngine(StrategySchema(**sample_strategy_dict))
+    bars = _bars_from_prices([100.0] * 20 + [101.0])
+    assert engine.generate_signal(bars)["signal"] == "HOLD"
+
+    corrected = bars.copy()
+    corrected.loc[bars.index[-1], "volume"] = 2_000_000
+    assert engine.generate_signal(corrected)["signal"] == "BUY"
+
+
+def test_indicator_cache_reuses_identical_frame_with_nan(
+    sample_strategy_dict, monkeypatch
+):
+    calculate = Mock(wraps=indicators.add_all_for_strategy)
+    monkeypatch.setattr(indicators, "add_all_for_strategy", calculate)
+    engine = SignalEngine(StrategySchema(**sample_strategy_dict))
+    bars = _bars_from_prices([float("nan")] + [100.0] * 25)
+
+    first = engine.generate_signal(bars)
+    second = engine.generate_signal(bars.copy())
+
+    calculate.assert_called_once()
+    assert first["warmup_complete"] is True
+    assert first["indicators"] == second["indicators"]
+
+
+@pytest.fixture
+def vwap_engine_in_cooldown(sample_strategy_dict):
+    sample_strategy_dict["strategy"].update(name="vwap_reversion", parameters={})
+    engine = SignalEngine(StrategySchema(**sample_strategy_dict))
+    engine.restore_state({"vwap_bars_since_signal": 1})
+    return engine
+
+
+def test_same_bar_correction_refreshes_indicators_without_advancing_cooldown(
+    vwap_engine_in_cooldown,
+):
+    engine = vwap_engine_in_cooldown
+    bars = _bars_from_prices(range(100, 140))
+    first = engine.generate_signal(bars)
+    assert first["reason"].startswith("Cooldown: 2/3")
+
+    bars.loc[bars.index[-1], "volume"] *= 2
+    corrected = engine.generate_signal(bars)
+    assert corrected["indicators"]["vwap"] > first["indicators"]["vwap"]
+    assert corrected["reason"] == first["reason"]
+    assert engine.get_state()["vwap_bars_since_signal"] == 2
+
+
+@pytest.mark.parametrize(
+    "extend_history", [False, True], ids=["new-bar", "longer-history"]
+)
+def test_vwap_cooldown_advances_on_timestamp_or_length_change(
+    vwap_engine_in_cooldown, extend_history, monkeypatch
+):
+    calculate = Mock(wraps=indicators.add_all_for_strategy)
+    monkeypatch.setattr(indicators, "add_all_for_strategy", calculate)
+    engine = vwap_engine_in_cooldown
+    bars = _bars_from_prices(range(100, 141))
+    initial = bars.iloc[1:] if extend_history else bars.iloc[:-1]
+    updated = bars if extend_history else bars.iloc[1:]
+
+    assert engine.generate_signal(initial)["reason"].startswith("Cooldown: 2/3")
+    next_result = engine.generate_signal(updated)
+    assert next_result["reason"].startswith("Cooldown: 3/3")
+    assert next_result["indicators"]["price"] == updated["close"].iloc[-1]
+    assert engine.generate_signal(updated.copy())["reason"] == next_result["reason"]
+    assert calculate.call_count == 2
+
+
+def test_indicator_parameter_change_refreshes_same_bar_without_advancing_cooldown(
+    vwap_engine_in_cooldown,
+):
+    engine = vwap_engine_in_cooldown
+    bars = _bars_from_prices(range(100, 140))
+    first = engine.generate_signal(bars)
+    assert first["reason"].startswith("Cooldown: 2/3")
+    assert first["indicators"]["vwap"] == pytest.approx(bars["close"].tail(20).mean())
+
+    engine.params["vwap_period"] = 10
+    updated = engine.generate_signal(bars)
+    assert updated["indicators"]["vwap"] == pytest.approx(bars["close"].tail(10).mean())
+    assert updated["reason"] == first["reason"]
 
 
 def test_ma_crossover_volume_confirmation_actually_blocks_signal(sample_strategy_dict):
