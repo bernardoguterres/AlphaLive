@@ -874,6 +874,83 @@ def test_buy_refreshes_equity_when_reconciliation_books_a_fill(
     assert sum(r["path"] == "/v2/account" for r in sim.state.requests[start:]) == 1
 
 
+@pytest.mark.parametrize("timeframe", ["1Day", "1Week"])
+def test_main_retries_after_restart_when_post_reconcile_equity_refresh_fails(
+    sim, partially_closed_trade, monkeypatch, caplog, timeframe
+):
+    om, risk, state, order_ids = partially_closed_trade
+    now = datetime(2024, 1, 2, 9, 40, tzinfo=main.ET)
+    week_key = main._iso_week_key(now)
+    morning_checks_done = set()
+    market_data = Mock()
+    market_data.get_latest_bars.return_value = pd.DataFrame(
+        {"open": [80.0, 80.0], "close": [80.0, 80.0]},
+        index=pd.date_range(end=now, periods=2),
+    )
+    market_data.get_current_price.return_value = 80.0
+    engine = Mock()
+    engine.generate_signal.return_value = {**BUY, "confidence": 1.0}
+    engine.get_state.return_value = {}
+
+    def check(manager, bot_state, guard):
+        main._check_signal_for_strategy(
+            manager.config.model_copy(update={"timeframe": timeframe}),
+            now,
+            guard,
+            {},
+            market_data,
+            {"AAPL": engine},
+            {"AAPL": manager},
+            None,
+            manager.broker,
+            Mock(),
+            manager.risk.global_risk,
+            bot_state,
+        )
+
+    get_all_positions = om.broker.get_all_positions
+
+    def positions_after_close_fill():
+        ctl(sim, "fill", client_order_id=order_ids[-1], qty=60, price=99.0)
+        ctl(sim, "fault", path="/v2/account", method="GET", mode="error404", count=1)
+        return get_all_positions()
+
+    # Finish the pending close just after main reads equity. Only the refresh
+    # inside execute_signal sees the one-shot HTTP 404.
+    with monkeypatch.context() as patch:
+        patch.setattr(om.broker, "get_all_positions", positions_after_close_fill)
+        check(om, state, morning_checks_done)
+
+    assert "Equity refresh failed" in caplog.text and "40410000" in caplog.text
+    assert risk.daily_pnl == pytest.approx(-140.0)
+    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
+    assert len(state.list_all_intents()) == 2
+    assert state.get_daily_eval_date("AAPL") is None
+    assert state.get_weekly_eval_key("AAPL") is None
+    engine.sync_position.assert_called_once_with(False, entry_price=0.0, peak_price=0.0)
+    assert morning_checks_done == {"AAPL"}
+    check(om, state, morning_checks_done)
+    engine.generate_signal.assert_called_once()
+    if timeframe == "1Week":
+        assert state.try_begin_weekly_eval("AAPL", week_key)
+        state.end_weekly_eval("AAPL", week_key)
+
+    state.close()
+    restarted, _, restored = build(
+        sim, state.state_file, {"risk": {"max_daily_loss_pct": 0.3}}, exclusive=True
+    )
+    try:
+        check(restarted, restored, set())
+        assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 3
+        assert engine.generate_signal.call_count == 2
+        if timeframe == "1Day":
+            assert restored.get_daily_eval_date("AAPL") == now.date().isoformat()
+        else:
+            assert restored.get_weekly_eval_key("AAPL") == week_key
+    finally:
+        restored.close()
+
+
 def test_main_rechecks_portfolio_loss_after_same_call_close_fill(
     sim, partially_closed_trade, caplog
 ):
@@ -920,6 +997,7 @@ def test_main_rechecks_portfolio_loss_after_same_call_close_fill(
     assert global_risk.get_global_stats()["start_equity"] == pytest.approx(99_860.0)
     assert global_risk.get_global_stats()["total_pnl"] == pytest.approx(-340.0)
     assert "Trade blocked (global): GLOBAL daily loss limit exceeded" in caplog.text
+    assert state.get_daily_eval_date("AAPL") == "2024-01-02"
     assert state.list_open_intents() == []
     assert sim.client_ids() == order_ids
     assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
