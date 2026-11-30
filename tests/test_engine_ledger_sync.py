@@ -589,10 +589,7 @@ class TestRestartsRestoreFromLedger:
         assert persisted["peak_bar_ts"] is None
 
     def test_restart_discards_phantom_vwap_long_state(self, temp_state_file):
-        """vwap_position=1 implies a long that doesn't exist - must be sanitized,
-
-        while short bookkeeping (-1) and cooldown counters are preserved.
-        """
+        """Discard an unconfirmed long and preserve its signal cooldown."""
         strat_cfg = _make_strategy_config("vwap_reversion", {}, ticker="AAPL")
         bot_state = BotState(state_file=temp_state_file)
         engine = SignalEngine(strat_cfg)
@@ -615,6 +612,43 @@ class TestRestartsRestoreFromLedger:
         persisted = bot_state.get_engine_state("AAPL")
         assert persisted["vwap_position"] == 0
         assert persisted["in_position"] is False
+
+    @pytest.mark.parametrize("has_ledger_long", [False, True], ids=["flat", "long"])
+    @pytest.mark.parametrize("in_position", [False, True])
+    def test_restart_migrates_legacy_vwap_short(
+        self, temp_state_file, has_ledger_long, in_position
+    ):
+        strat_cfg = _make_strategy_config("vwap_reversion", {}, ticker="AAPL")
+        bot_state = BotState(state_file=temp_state_file)
+        if has_ledger_long:
+            bot_state.record_position_open("AAPL", qty=10, entry_price=100.0)
+            bot_state.set_position_high("AAPL", 105.0)
+        timestamp = "2024-01-02T19:30:00+00:00"
+        bot_state.save_engine_state(
+            "AAPL",
+            {
+                "in_position": in_position,
+                "vwap_position": -1,
+                "vwap_bars_since_signal": 0,
+                "vwap_last_bar_ts": timestamp,
+                "shadow_position": True,
+                "entry_price": 115.0,
+                "peak_price": 120.0,
+            },
+        )
+
+        engine = SignalEngine(strat_cfg)
+        main_module._restore_engine_states([strat_cfg], {"AAPL": engine}, bot_state)
+
+        restored = engine.get_state()
+        assert restored == BotState(temp_state_file).get_engine_state("AAPL")
+        assert restored["vwap_position"] == int(has_ledger_long)
+        assert restored["in_position"] is has_ledger_long
+        assert restored["entry_price"] == (100.0 if has_ledger_long else 0.0)
+        assert restored["peak_price"] == (105.0 if has_ledger_long else 0.0)
+        assert restored["shadow_position"] is False
+        assert restored["vwap_bars_since_signal"] == 10**9
+        assert restored["vwap_last_bar_ts"] == timestamp
 
     def test_restart_rebuilds_engine_state_when_ledger_has_position_and_state_missing(
         self, temp_state_file

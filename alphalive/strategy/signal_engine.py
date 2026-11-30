@@ -105,10 +105,8 @@ class SignalEngine:
         # re-basing can't fake a trailing-stop breach.
         self._peak_bar_ts: Optional[str] = None
 
-        # vwap_reversion state machine (mirrors AlphaLab's position/cooldown
-        # bookkeeping exactly; rewritten 2026-07-10 - was stateless, which
-        # re-emitted entries every bar and never emitted the VWAP-return exit)
-        self._vwap_position: int = 0  # 0=flat, 1=long, -1=short (bookkeeping)
+        # VWAP strategy position and completed-bar cooldown.
+        self._vwap_position: int = 0  # 0=flat, 1=long
         self._vwap_bars_since_signal: int = 10**9  # large = no cooldown at start
         self._vwap_last_bar_ts: Optional[pd.Timestamp] = None
 
@@ -329,6 +327,16 @@ class SignalEngine:
             )
         self._protective_exit_ts = state.get("protective_exit_ts")
         self._shadow_position = bool(state.get("shadow_position", False))
+        if self.strategy_name == "vwap_reversion" and self._vwap_position == -1:
+            # A legacy short was never held. Its position and signal cooldown
+            # are both phantom, even when the snapshot says in_position.
+            self._vwap_position = 0
+            self._vwap_bars_since_signal = 10**9
+            self._in_position = False
+            self._shadow_position = False
+            self._entry_price = 0.0
+            self._peak_price = 0.0
+            self._peak_bar_ts = None
         if self._in_position:
             logger.info(
                 f"Signal engine state restored | {self.strategy_name}: in position "
@@ -1046,29 +1054,14 @@ class SignalEngine:
         }
 
     def _vwap_reversion_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
-        """
-        VWAP Mean Reversion Strategy - stateful, mirroring AlphaLab exactly.
+        """Trade long VWAP mean reversion with a completed-bar cooldown.
 
-        State machine (position bookkeeping, matches AlphaLab bar-for-bar):
-          flat:  BUY  when close < VWAP - dev*std AND RSI < oversold  -> long
-                 SELL when close > VWAP + dev*std AND RSI > overbought -> short*
-          long:  SELL when close >= VWAP (mean-reversion target reached)
-          short: BUY  when close <= VWAP
-        A cooldown of `cooldown_days` bars follows every signal.
-
-        *Short entries are signal bookkeeping only - live execution is
-        long-only (OrderManager blocks SELLs with no position) - but the
-        state machine must track them or every subsequent signal diverges
-        from the AlphaLab backtest.
-
-        Rewritten 2026-07-10: was a stateless band-crosser (re-emitted
-        entries every bar, no VWAP-return exit, no cooldown) on top of a
-        cumulative VWAP - a different strategy than AlphaLab backtests.
+        Enter below the lower deviation band with oversold RSI. Exit an
+        open long when the price returns to VWAP.
         """
         deviation_threshold = self.params.get("deviation_threshold", 2.0)
         rsi_period = self.params.get("rsi_period", 14)
         oversold = self.params.get("oversold", 30)
-        overbought = self.params.get("overbought", 70)
         cooldown = self.params.get("cooldown_days", 3)
 
         rsi_col = f"rsi_{rsi_period}"
@@ -1149,47 +1142,20 @@ class SignalEngine:
                         f"RSI={rsi:.2f} < {oversold}"
                     ),
                 )
-            if current_price > upper_band and rsi > overbought:
-                self._vwap_position = -1
-                self._in_position = True
-                return _emit(
-                    "SELL",
-                    min(1.0, (current_price - upper_band) / upper_band * 10),
-                    (
-                        f"VWAP overbought reversion: Price {current_price:.2f} > "
-                        f"VWAP+{deviation_threshold}σ={upper_band:.2f}, "
-                        f"RSI={rsi:.2f} > {overbought}"
-                    ),
-                )
             return _hold(
                 f"No entry: deviation {deviation:.2f}σ, RSI {rsi:.1f} "
-                f"(need <{oversold} below -{deviation_threshold}σ or "
-                f">{overbought} above +{deviation_threshold}σ)"
+                f"(need <{oversold} below -{deviation_threshold}σ)"
             )
 
-        if self._vwap_position == 1:
-            if current_price >= vwap:
-                self._vwap_position = 0
-                self._in_position = False
-                return _emit(
-                    "SELL",
-                    0.8,
-                    f"Exit long: price {current_price:.2f} returned to VWAP {vwap:.2f}",
-                )
-            return _hold(
-                f"Holding long: price {current_price:.2f} below VWAP {vwap:.2f}"
-            )
-
-        # self._vwap_position == -1
-        if current_price <= vwap:
+        if current_price >= vwap:
             self._vwap_position = 0
             self._in_position = False
             return _emit(
-                "BUY",
+                "SELL",
                 0.8,
-                f"Exit short: price {current_price:.2f} returned to VWAP {vwap:.2f}",
+                f"Exit long: price {current_price:.2f} returned to VWAP {vwap:.2f}",
             )
-        return _hold(f"Holding short: price {current_price:.2f} above VWAP {vwap:.2f}")
+        return _hold(f"Holding long: price {current_price:.2f} below VWAP {vwap:.2f}")
 
     def _bollinger_rsi_combo_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
         """
