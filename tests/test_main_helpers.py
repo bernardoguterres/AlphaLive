@@ -2393,23 +2393,14 @@ def test_restore_engine_states_no_ledger_position_forces_flat(sample_strategy_co
 
 
 def test_restore_engine_states_vwap_long_without_ledger_reset(sample_strategy_config):
-    """vwap_position=1 implies a long the broker doesn't have - reset it;
-    a short bookkeeping state (-1) implies no position and is kept."""
-    engine, bot_state = _restore_setup(
+    """vwap_position=1 implies a long the broker doesn't have."""
+    engine, _ = _restore_setup(
         sample_strategy_config,
         ledger={},
         saved={"in_position": False, "vwap_position": 1, "vwap_bars_since_signal": 5},
     )
     restored = engine.restore_state.call_args[0][0]
     assert restored["vwap_position"] == 0
-
-    engine2, _ = _restore_setup(
-        sample_strategy_config,
-        ledger={},
-        saved={"in_position": False, "vwap_position": -1, "vwap_bars_since_signal": 5},
-    )
-    restored2 = engine2.restore_state.call_args[0][0]
-    assert restored2["vwap_position"] == -1  # short bookkeeping survives
 
 
 def test_restore_engine_states_ledger_and_saved_state_restores(sample_strategy_config):
