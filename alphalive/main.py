@@ -40,7 +40,12 @@ from alphalive.state import (
 from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.broker.transport import READ_ONLY_ENV
 from alphalive.data.market_data import MarketDataFetcher, DataStaleError
-from alphalive.strategy.signal_engine import SignalEngine
+from alphalive.strategy.signal_engine import (
+    SMA_200_BEAR_FILTER_MIN_BARS,
+    SignalEngine,
+    bear_market_filter_enabled,
+    ma_crossover_replay_bars,
+)
 from alphalive.execution.risk_manager import RiskManager, GlobalRiskManager
 from alphalive.execution.order_manager import OrderManager
 from alphalive.notifications.telegram_bot import TelegramNotifier
@@ -527,6 +532,51 @@ def _sync_engines_with_ledger(
             bot_state.save_engine_state(ticker, after)
 
 
+def _signal_lookback(strategy_config, default_bars: int) -> int:
+    if strategy_config.strategy.name != "ma_crossover":
+        return default_bars
+
+    params = strategy_config.strategy.parameters
+    lookback = max(default_bars, ma_crossover_replay_bars(params))
+    if bear_market_filter_enabled(getattr(strategy_config, "execution", None), params):
+        lookback = max(lookback, SMA_200_BEAR_FILTER_MIN_BARS)
+    return lookback
+
+
+def _evaluate_runtime_signal(strategy_config, market_data, df, generate_signal):
+    if strategy_config.strategy.name != "ma_crossover":
+        return df, generate_signal(df)
+
+    result = generate_signal(df, history_start_known=False)
+    if not result.get("cooldown_ambiguous"):
+        return df, result
+
+    # One additional window, shared across startup and periodic checks so
+    # they can reuse the same fetch. The schema caps this request at 701 bars.
+    expanded_lookback = _signal_lookback(strategy_config, 250) + 100
+    if len(df) >= expanded_lookback:
+        return df, result
+    try:
+        expanded = market_data.get_latest_bars(
+            ticker=strategy_config.ticker,
+            timeframe=strategy_config.timeframe,
+            lookback_bars=expanded_lookback,
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not expand MA history for %s: %s", strategy_config.ticker, e
+        )
+        return df, result
+    bar = df.index[-1]
+    # The next bar may complete during the fetch. Evaluate the original bar.
+    expanded = expanded.loc[expanded.index <= bar]
+    if len(expanded) <= len(df) or expanded.index[-1] != bar:
+        return df, result
+
+    # A short response can settle the decision, but it cannot prove origin.
+    return expanded, generate_signal(expanded, history_start_known=False)
+
+
 def _run_startup_warmup(
     all_strategy_configs: list,
     market_data,
@@ -547,15 +597,22 @@ def _run_startup_warmup(
         logger.info(f"  Warming up {strategy_config.strategy.name} ({ticker})...")
         try:
             df = market_data.get_latest_bars(
-                ticker, strategy_config.timeframe, lookback_bars=250
+                ticker,
+                strategy_config.timeframe,
+                lookback_bars=_signal_lookback(strategy_config, 250),
             )
             # The warmup signal is a throwaway - but generate_signal() mutates
             # stateful strategies (an entry here would flip _in_position without
             # any order, silently consuming the real 9:35 AM entry signal).
             # Snapshot and restore around it.
-            _pre_warmup_state = signal_engine_map[ticker].get_state()
-            test_signal = signal_engine_map[ticker].generate_signal(df)
-            signal_engine_map[ticker].restore_state(_pre_warmup_state)
+            engine = signal_engine_map[ticker]
+            pre_warmup_state = engine.get_state()
+            try:
+                df, test_signal = _evaluate_runtime_signal(
+                    strategy_config, market_data, df, engine.generate_signal
+                )
+            finally:
+                engine.restore_state(pre_warmup_state)
             warmup_complete = test_signal.get("warmup_complete", True)
 
             if not warmup_complete:
@@ -564,7 +621,7 @@ def _run_startup_warmup(
                 )
                 notifier.send_alert(
                     f"⚠️ Indicator warmup incomplete for {ticker} on startup. "
-                    f"Some indicators have NaN values."
+                    f"{test_signal.get('reason', 'Some indicators have NaN values.')}"
                 )
             else:
                 logger.info(
@@ -767,7 +824,7 @@ def _check_signal_for_strategy(
         df = market_data.get_latest_bars(
             ticker=strat_cfg.ticker,
             timeframe=strat_cfg.timeframe,
-            lookback_bars=200,
+            lookback_bars=_signal_lookback(strat_cfg, 200),
         )
 
         # CRITICAL: Corporate action detection (splits, special dividends).
@@ -806,11 +863,17 @@ def _check_signal_for_strategy(
         # returns - the abandoned worker thread is not forcibly killed (not
         # possible in pure Python), but it no longer blocks the caller.
         executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(
-            signal_engine_map[strat_cfg.ticker].generate_signal, df
-        )
+        engine = signal_engine_map[strat_cfg.ticker]
+
+        def generate_with_timeout(bars, **kwargs):
+            return executor.submit(engine.generate_signal, bars, **kwargs).result(
+                timeout=timeout
+            )
+
         try:
-            signal_result = future.result(timeout=timeout)
+            df, signal_result = _evaluate_runtime_signal(
+                strat_cfg, market_data, df, generate_with_timeout
+            )
         except FutureTimeoutError:
             logger.critical(
                 f"Signal generation timed out after {timeout}s for "
@@ -825,9 +888,9 @@ def _check_signal_for_strategy(
             _mark_periodic_check_attempted(
                 strat_cfg, now_et, morning_checks_done, bot_state
             )
-            executor.shutdown(wait=False)
             return
-        executor.shutdown(wait=False)
+        finally:
+            executor.shutdown(wait=False)
 
         logger.info(
             f"Signal: {signal_result['signal']} | "
@@ -841,6 +904,17 @@ def _check_signal_for_strategy(
             )
         except Exception as e:  # display only - never blocks a decision
             logger.debug(f"Could not record last signal: {e}")
+
+        if strat_cfg.strategy.name == "ma_crossover" and not signal_result.get(
+            "warmup_complete", True
+        ):
+            logger.warning(
+                f"Skipping signal check for {strat_cfg.ticker}: {signal_result['reason']}"
+            )
+            _mark_periodic_check_attempted(
+                strat_cfg, now_et, morning_checks_done, bot_state
+            )
+            return
 
         if "indicators" in signal_result:
             indicator_str = " | ".join(
