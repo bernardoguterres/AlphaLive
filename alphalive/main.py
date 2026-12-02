@@ -354,7 +354,8 @@ def _restore_engine_states(
 
     The persisted engine state is only trusted when the position ledger (which
     _sync_position_ledger just reconciled with the broker) agrees:
-    - ledger has no position  -> engine must be flat, whatever was saved
+    - ledger has no position  -> clear phantom longs, preserving an active
+      VWAP protective-exit shadow
     - ledger has a position   -> engine must be in-position; if the saved state
       is missing/flat (e.g. state written by an older version), rebuild it from
       the ledger entry price and the tracked position high.
@@ -380,9 +381,18 @@ def _restore_engine_states(
             continue
 
         if ledger_entry is None:
-            # No broker position. Long-implying state must be cleared, but
-            # position-free bookkeeping such as the VWAP cooldown survives.
             if saved:
+                # A protective VWAP close leaves a strategy position until
+                # reversion. The broker position is already flat.
+                if (
+                    strategy_config.strategy.name == "vwap_reversion"
+                    and saved.get("shadow_position")
+                    and saved.get("in_position")
+                    and saved.get("vwap_position") == 1
+                ):
+                    engine.restore_state(saved)
+                    continue
+                # Clear phantom longs and keep position-free bookkeeping.
                 sanitized = dict(saved)
                 if sanitized.get("in_position") or sanitized.get("vwap_position") == 1:
                     logger.warning(
