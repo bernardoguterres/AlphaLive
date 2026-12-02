@@ -228,6 +228,11 @@ def load_strategy(path: str) -> StrategySchema:
 
         # Validate with Pydantic
         strategy_config = StrategySchema(**migrated_config)
+        if (
+            strategy_config.strategy.name == "greenblatt_weekly"
+            and strategy_config.timeframe != "1Week"
+        ):
+            raise ValueError("Greenblatt Weekly requires 1Week bars")
 
         logger.info(
             f"Strategy loaded: {strategy_config.strategy.name} on "
