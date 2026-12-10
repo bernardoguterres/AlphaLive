@@ -22,6 +22,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
 import secrets
 import sys
@@ -444,7 +445,7 @@ def _build_payload() -> Dict[str, Any]:
 
     # ---- orders ----
     try:
-        out["orders"] = _fetch_dashboard_orders(_get_broker())
+        out["orders"] = _fetch_dashboard_orders(_get_broker(), state)
     except Exception as exc:
         out["orders"] = []
         out["orders_error"] = str(exc)
@@ -630,7 +631,44 @@ async def api_positions():
     return {"positions": result, "count": len(result)}
 
 
-def _fetch_dashboard_orders(broker) -> list[dict]:
+def _apply_confirmed_fill(row, intent):
+    """Use the booked cumulative fill as a floor for this broker order."""
+    if intent.get("ticker") != row["symbol"]:
+        return
+    expected_side = {"BUY": "buy", "CLOSE": "sell", "SELL": "sell"}.get(
+        intent.get("side")
+    )
+    if expected_side != row["side"]:
+        return
+    try:
+        qty = float(intent.get("filled_qty_applied") or 0)
+        value = float(intent.get("filled_value_applied") or 0)
+    except (TypeError, ValueError):
+        return
+    if not (math.isfinite(qty) and math.isfinite(value) and qty > 0 and value > 0):
+        return
+    if qty < row["filled_qty"]:
+        return
+
+    advanced = qty > row["filled_qty"]
+    if advanced or not row["filled_avg_price"]:
+        row["filled_qty"] = qty
+        row["filled_avg_price"] = value / qty
+    terminal = {
+        "filled": "filled",
+        "cancelled": "canceled",
+        "rejected": "rejected",
+        "expired": "expired",
+    }
+    if intent.get("status") in terminal:
+        row["status"] = terminal[intent["status"]]
+    elif intent.get("status") == "reconciled" and abs(qty - row["qty"]) <= EPS:
+        row["status"] = "filled"
+    elif advanced or row["status"] in {"new", "accepted", "pending_new"}:
+        row["status"] = "partially_filled"
+
+
+def _fetch_dashboard_orders(broker, state) -> list[dict]:
     """Serialize today's Eastern order window and pair visible fills by quantity."""
     from alpaca.trading.enums import QueryOrderStatus
     from alpaca.trading.requests import GetOrdersRequest
@@ -639,6 +677,15 @@ def _fetch_dashboard_orders(broker) -> list[dict]:
     since = datetime.combine(today, time.min, tzinfo=ET).astimezone(timezone.utc)
     request = GetOrdersRequest(status=QueryOrderStatus.ALL, after=since, limit=50)
     raw = broker._retry_with_backoff(broker.trading_client.get_orders, request)
+    intents = (state.get("submission_intents") or {}).values()
+    by_broker_id = {
+        i["broker_order_id"]: i for i in intents if i.get("broker_order_id")
+    }
+    by_client_id = {
+        i["client_order_id"]: i
+        for i in intents
+        if not i.get("broker_order_id") and i.get("client_order_id")
+    }
     orders, fills = [], []
     for order in raw:
         row = {
@@ -656,6 +703,14 @@ def _fetch_dashboard_orders(broker) -> list[dict]:
             "filled_at": _dt_str(order.filled_at),
             "realized_pnl": None,
         }
+        client_id = getattr(order, "client_order_id", None)
+        intent = by_broker_id.get(row["id"]) or by_client_id.get(client_id)
+        if intent and (
+            not client_id
+            or not intent.get("client_order_id")
+            or intent["client_order_id"] == client_id
+        ):
+            _apply_confirmed_fill(row, intent)
         orders.append(row)
         # A canceled order can still have filled shares. Its update timestamp
         # bounds the partial fill when the broker has no full-fill timestamp.
@@ -688,15 +743,15 @@ def _fetch_dashboard_orders(broker) -> list[dict]:
 async def api_trades():
     """Today's Alpaca orders + state file trades_today."""
     broker = _require_broker()
+    state = _read_state()
     orders = []
     try:
-        orders = _fetch_dashboard_orders(broker)
+        orders = _fetch_dashboard_orders(broker, state)
     except HTTPException:
         raise
     except Exception as exc:
         logger.warning(f"Order fetch failed: {exc}")
 
-    state = _read_state()
     return {
         "orders": orders,
         "total": len(orders),

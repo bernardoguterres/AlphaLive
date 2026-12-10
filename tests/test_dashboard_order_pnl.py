@@ -113,3 +113,102 @@ def test_dashboard_trades_and_daily_pnl_use_same_eastern_day(
     assert [row["id"] for row in listed] == ["today-sell", "today-buy"]
     assert listed[0]["realized_pnl"] == 100
     assert broker.trading_client.get_orders.call_args.args[0].after == midnight_utc
+
+
+@pytest.mark.parametrize(
+    "reported_qty,reported_price,broker_status,intent_status,expected",
+    [
+        (
+            2,
+            95,
+            "partially_filled",
+            "partially_filled",
+            (4, 90, -40, "partially_filled"),
+        ),
+        (0, None, "canceled", "partially_filled", (4, 90, -40, "partially_filled")),
+        (0, None, "new", "cancelled", (4, 90, -40, "canceled")),
+        (4, None, "partially_filled", "cancelled", (4, 90, -40, "canceled")),
+        (2, 90, "partially_filled", "reconciled", (10, 84, -160, "filled")),
+        (10, 84, "filled", "partially_filled", (10, 84, -160, "filled")),
+    ],
+)
+def test_order_display_after_restart(
+    tmp_path,
+    monkeypatch,
+    reported_qty,
+    reported_price,
+    broker_status,
+    intent_status,
+    expected,
+):
+    import json
+
+    now = datetime.now(timezone.utc)
+
+    def order(key, side, qty, price, status, at):
+        return SimpleNamespace(
+            id=key,
+            client_order_id=f"client-{key}",
+            symbol="AAPL",
+            side=side,
+            qty=10,
+            filled_qty=qty,
+            filled_avg_price=price,
+            order_type="market",
+            status=status,
+            submitted_at=at,
+            updated_at=at,
+            filled_at=at if status == "filled" else None,
+        )
+
+    broker = Mock()
+    broker._retry_with_backoff.return_value = [
+        order("exit", "sell", reported_qty, reported_price, broker_status, now),
+        order("entry", "buy", 10, 100, "filled", now - timedelta(minutes=2)),
+    ]
+    broker.get_account.side_effect = RuntimeError("No account snapshot")
+    broker.get_market_hours.return_value = {"is_open": True}
+    broker.get_all_positions.return_value = []
+    state = tmp_path / "state.json"
+    intent = dict(
+        ticker="AAPL",
+        side="CLOSE",
+        broker_order_id="exit",
+        client_order_id="client-exit",
+        status=intent_status,
+        filled_qty_applied=4,
+        filled_value_applied=360,
+    )
+    if intent_status == "reconciled":
+        intent.update(filled_qty_applied=10, filled_value_applied=840)
+    state.write_text(
+        json.dumps(
+            {
+                "submission_intents": {
+                    "first": intent,
+                    "other": dict(
+                        intent,
+                        broker_order_id="unrelated",
+                        client_order_id="other",
+                        filled_qty_applied=9,
+                    ),
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("STATE_FILE", str(state))
+    monkeypatch.setattr(server, "_get_broker", lambda: broker)
+    monkeypatch.setattr(server, "_PASSWORD", "")
+    client = TestClient(server.app)
+    rest = client.get("/api/trades")
+    assert rest.status_code == 200
+    with client.websocket_connect("/ws") as ws:
+        pushed = ws.receive_json()["orders"]
+    assert pushed == rest.json()["orders"]
+    row = pushed[0]
+    assert (
+        row["filled_qty"],
+        row["filled_avg_price"],
+        row["realized_pnl"],
+        row["status"],
+    ) == expected
