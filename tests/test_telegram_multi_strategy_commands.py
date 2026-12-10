@@ -79,6 +79,11 @@ def _risk_manager(daily_pnl=0.0):
     rm.daily_pnl = daily_pnl
     rm.daily_trades = []
     rm.consecutive_losses = 0
+    rm.daily_performance.side_effect = lambda: (
+        rm.daily_trades,
+        rm.daily_pnl,
+        rm.consecutive_losses,
+    )
     rm.trading_paused_manual = False
     rm.trading_paused_by_circuit_breaker = False
     rm.degraded_mode = False
