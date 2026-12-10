@@ -802,6 +802,16 @@ class BotState:
                     "last_trade_bar_ts": previous.get("last_trade_bar_ts", {}),
                 }
             )
+            # Publish the reporting detail in the same save as the fill cursor.
+            # Missing historical rows on upgrade cannot be reconstructed from a total.
+            counters.setdefault(
+                "fill_history_complete",
+                previous.get("date") != today or "daily_trades" in previous,
+            )
+            counters["daily_trades"] = [
+                *counters.get("daily_trades", []),
+                {"ticker": ticker, "pnl": result["realized_pnl"], "timestamp": now_iso},
+            ]
             counters.update(project_fill_risk(counters, result, loss_limit))
             risk_counters[ticker] = counters
             result["risk_counters"] = counters

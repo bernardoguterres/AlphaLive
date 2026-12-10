@@ -84,6 +84,7 @@ class RiskManager:
         # Daily tracking
         self.daily_pnl = 0.0
         self.daily_trades: List[Dict] = []
+        self.fill_history_complete = True
         self.last_reset_date: Optional[date] = None
 
         # Circuit breakers
@@ -167,6 +168,7 @@ class RiskManager:
 
             self.daily_pnl = 0.0
             self.daily_trades = []
+            self.fill_history_complete = True
             self.consecutive_losses = 0
             self.trading_paused_by_circuit_breaker = False
             self.trades_today = 0  # NEW: Reset trade counter
@@ -521,6 +523,10 @@ class RiskManager:
         saved = bot_state.get_risk_counters(key, today.isoformat())
         if saved:
             self.trades_today = int(saved.get("trades_today", 0))
+            self.daily_trades = list(saved.get("daily_trades", []))
+            self.fill_history_complete = saved.get(
+                "fill_history_complete", "daily_trades" in saved
+            )
             self.daily_pnl = float(saved.get("daily_pnl", 0.0))
             self.consecutive_losses = int(saved.get("consecutive_losses", 0))
             self.trading_paused_by_circuit_breaker = bool(
@@ -550,6 +556,8 @@ class RiskManager:
                 "date": (self.last_reset_date or datetime.now(ET).date()).isoformat(),
                 "trades_today": self.trades_today,
                 "daily_pnl": self.daily_pnl,
+                "daily_trades": list(self.daily_trades),
+                "fill_history_complete": self.fill_history_complete,
                 "consecutive_losses": self.consecutive_losses,
                 "circuit_breaker": self.trading_paused_by_circuit_breaker,
                 "last_trade_bar_ts": self.last_trade_bar_ts,
@@ -610,15 +618,29 @@ class RiskManager:
                     f"losing round trips ({self.strategy_name}). New entries "
                     f"paused for the day."
                 )
-        self.daily_trades.append(
-            {
-                "ticker": fill.get("ticker"),
-                "pnl": float(fill.get("realized_pnl", 0.0)),
-                "timestamp": datetime.now(ET).isoformat(),
-            }
-        )
-        if persisted is None:
+        if persisted is not None:
+            self.daily_trades = list(counters["daily_trades"])
+            self.fill_history_complete = counters["fill_history_complete"]
+        else:
+            self.daily_trades.append(
+                {
+                    "ticker": fill.get("ticker"),
+                    "pnl": float(fill.get("realized_pnl", 0.0)),
+                    "timestamp": datetime.now(ET).isoformat(),
+                }
+            )
             self._persist()
+
+    @_serialize_accounting
+    def daily_performance(self):
+        """Read one coherent ET-day snapshot without changing counters at midnight."""
+        if (
+            self.last_reset_date is not None
+            and self.last_reset_date != datetime.now(ET).date()
+        ):
+            return [], 0.0, 0
+        rows = list(self.daily_trades) if self.fill_history_complete else None
+        return rows, self.daily_pnl, self.consecutive_losses
 
     def check_cooldown(self, ticker: str, current_bar) -> bool:
         """

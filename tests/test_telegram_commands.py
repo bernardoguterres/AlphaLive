@@ -39,6 +39,11 @@ def mock_components():
         {"ticker": "MSFT", "pnl": -54.70},
     ]
     risk_manager.consecutive_losses = 0
+    risk_manager.daily_performance.side_effect = lambda: (
+        risk_manager.daily_trades,
+        risk_manager.daily_pnl,
+        risk_manager.consecutive_losses,
+    )
     risk_manager.trading_paused_manual = False
     risk_manager.trading_paused_by_circuit_breaker = False
 
@@ -424,11 +429,119 @@ def test_poll_network_error_is_one_warning_line(mock_components, caplog):
     def stop_after_sleep(_):
         listener._running = False
 
-    with patch("httpx.get", side_effect=httpx.ConnectError("nodename nor servname")), patch(
-        "time.sleep", side_effect=stop_after_sleep
-    ), caplog.at_level(logging.DEBUG):
+    with patch(
+        "httpx.get", side_effect=httpx.ConnectError("nodename nor servname")
+    ), patch("time.sleep", side_effect=stop_after_sleep), caplog.at_level(
+        logging.DEBUG
+    ):
         listener._poll_loop()
 
     recs = [r for r in caplog.records if "Telegram poll" in r.getMessage()]
     assert [r.levelname for r in recs] == ["WARNING"]
     assert recs[0].exc_info is None
+
+
+def test_performance_after_partial_close_and_restart(tmp_path, mock_components):
+    from tests.test_execution_lifecycle_sim import CONFIG
+    from alphalive.execution.risk_manager import RiskManager
+    from alphalive.state import BotState
+    from alphalive.strategy_schema import StrategySchema
+
+    path = str(tmp_path / "state.json")
+    cfg = StrategySchema(**CONFIG)
+
+    def start():
+        state = BotState(path)
+        risk = RiskManager(cfg.risk, cfg.execution, "example", cfg.safety_limits)
+        risk.attach_state(state, "AAPL")
+        listener = TelegramCommandListener(
+            "test",
+            "123456",
+            mock_components["order_manager"],
+            risk,
+            mock_components["broker"],
+            mock_components["notifier"],
+            cfg,
+        )
+        return state, risk, listener
+
+    def performance(listener):
+        listener._handle_command("/performance AAPL")
+        return mock_components["notifier"].send_message.call_args.args[0]
+
+    state, risk, listener = start()
+    buy = state.create_submission_intent("AAPL", "BUY", 10, "market")["intent_id"]
+    sell = state.create_submission_intent("AAPL", "CLOSE", 10, "market")["intent_id"]
+    risk.record_fill_result(
+        state.apply_intent_fill_progress(buy, 10, 100, 1, loss_limit=3)
+    )
+    # Crash between the durable partial-fill transaction and the in-memory update.
+    state.apply_intent_fill_progress(sell, 4, 90, 1, loss_limit=3)
+    state.close()
+    state, risk, listener = start()
+    assert "Total P&L:</b> $-42.00" in performance(listener)
+    assert "Total Trades:</b> 2" in performance(listener)
+    risk.record_fill_result(
+        state.apply_intent_fill_progress(sell, 10, 84, 1, loss_limit=3)
+    )
+    assert state.apply_intent_fill_progress(sell, 10, 84, 1, loss_limit=3) is None
+    assert "Total P&L:</b> $-162.00" in performance(listener)
+    assert "Total Trades:</b> 3" in performance(listener)
+    state.close()
+
+
+def test_performance_with_legacy_counters(tmp_path, mock_components):
+    from tests.test_execution_lifecycle_sim import CONFIG
+    from alphalive.execution.risk_manager import RiskManager
+    from alphalive.state import BotState
+    from alphalive.strategy_schema import StrategySchema
+
+    state = BotState(str(tmp_path / "old.json"))
+    state.set_risk_counters(
+        "AAPL",
+        {
+            "date": datetime.now(ET).date().isoformat(),
+            "daily_pnl": -40.0,
+            "trades_today": 2,
+        },
+    )
+    cfg = StrategySchema(**CONFIG)
+    risk = RiskManager(cfg.risk, cfg.execution, "example", cfg.safety_limits)
+    risk.attach_state(state, "AAPL")
+    listener = TelegramCommandListener(
+        "test",
+        "123456",
+        mock_components["order_manager"],
+        risk,
+        mock_components["broker"],
+        mock_components["notifier"],
+        cfg,
+    )
+    listener._handle_command("/performance")
+    message = mock_components["notifier"].send_message.call_args.args[0]
+    assert "Total P&L:</b> $-40.00" in message
+    assert "unavailable" in message
+    assert "Win Rate" not in message
+
+    # A post-upgrade fee changes today's known P&L without completing its history.
+    buy = state.create_submission_intent("AAPL", "BUY", 1, "market")["intent_id"]
+    risk.record_fill_result(
+        state.apply_intent_fill_progress(buy, 1, 100, 1, loss_limit=3)
+    )
+    path = tmp_path / "old.json"
+    before_report = path.read_bytes()
+    listener._handle_command("/performance")
+    message = mock_components["notifier"].send_message.call_args.args[0]
+    assert "Total P&L:</b> $-41.00" in message
+    assert "unavailable" in message
+    assert "Win Rate" not in message
+    # A read after the ET day changes must not reset counter storage.
+    with patch("alphalive.execution.risk_manager.datetime") as clock:
+        from datetime import timedelta
+
+        clock.now.return_value = datetime.now(ET) + timedelta(days=1)
+        listener._handle_command("/performance")
+        message = mock_components["notifier"].send_message.call_args.args[0]
+        assert "No trades yet today" in message
+    assert path.read_bytes() == before_report
+    state.close()

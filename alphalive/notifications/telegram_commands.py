@@ -785,7 +785,13 @@ class TelegramCommandListener:
             )
 
     def _format_performance(self, ticker, rm, account, compact: bool = False) -> str:
-        trades = getattr(rm, "daily_trades", None) or []
+        trades, total_pnl, consecutive_losses = rm.daily_performance()
+        if trades is None:
+            return (
+                f"<b>Performance ({ticker})</b> today (ET)\n"
+                f"<b>Total P&L:</b> ${total_pnl:.2f}\n"
+                "Per-fill statistics unavailable for this day."
+            )
 
         if not trades:
             return (
@@ -798,7 +804,6 @@ class TelegramCommandListener:
         wins = len([t for t in trades if t.get("pnl", 0) > 0])
         losses = len([t for t in trades if t.get("pnl", 0) < 0])
         win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
-        total_pnl = sum(t.get("pnl", 0) for t in trades)
         pnl_pct = (total_pnl / account.equity * 100) if account.equity > 0 else 0
         pnl_sign = "+" if total_pnl >= 0 else ""
 
@@ -818,11 +823,9 @@ class TelegramCommandListener:
             f"{best_trade.get('ticker', 'UNKNOWN')} +${best_pnl:.2f} (+{best_pct:.2f}%)"
         )
         worst_str = f"{worst_trade.get('ticker', 'UNKNOWN')} ${worst_pnl:.2f} ({worst_pct:.2f}%)"
-        consecutive_losses = getattr(rm, "consecutive_losses", 0)
-        start_date = self.start_time.strftime("%b %d")
 
         return (
-            f"📈 <b>Performance ({ticker})</b> (since {start_date})\n\n"
+            f"📈 <b>Performance ({ticker})</b> today (ET)\n\n"
             f"<b>Total Trades:</b> {total_trades} ({wins}W / {losses}L)\n"
             f"<b>Total P&L:</b> {pnl_sign}${total_pnl:.2f} ({pnl_sign}{pnl_pct:.2f}%)\n"
             f"<b>Win Rate:</b> {win_rate:.1f}%\n\n"
@@ -848,7 +851,7 @@ class TelegramCommandListener:
             "/resume - Resume trading (reports any other halt still active)\n"
             "/close_all - Close all positions, all strategies (asks for confirmation)\n"
             "/config [TICKER] - View strategy configuration\n"
-            "/performance [TICKER] - Performance stats since bot started\n"
+            "/performance [TICKER] - Performance stats for today (ET)\n"
             "/help - Show this help message"
             f"{targeting_note}"
         )
