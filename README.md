@@ -143,6 +143,10 @@ A separate FastAPI dashboard reads the bot's state file and Alpaca account direc
 
 Telegram, where configured, supports `/status`, `/pause`, `/resume`, `/close_all` (requires `/confirm_close`), `/config [TICKER]`, `/performance [TICKER]`, and `/help`. In multi-strategy mode every command spans all registered strategies: `/pause`/`/resume` gate all of them via a shared, persisted risk-control object; `/status` gives an aggregate plus per-strategy summary; `/close_all` closes each position through its owning strategy and reports failures or uncertain outcomes; `/config`/`/performance` summarize per-strategy unless given an explicit ticker.
 
+**Reading fills after restart.** Dashboard order rows use the cumulative quantity and value already booked for the matching order when a broker snapshot falls behind. A genuinely newer broker fill can appear before the bot reconciles it. An order row’s matched P&L uses the fills visible in the dashboard’s order window. The risk panel reports the bot’s booked daily P&L.
+
+Telegram `/performance` reports the strategy’s realized P&L for the current Eastern trading day, including booked commissions. Its trade count and win rate use individual fills. An entry and two partial exit fills count as three observations for one round trip. After a restart, the report restores same-day fill detail from state. With an older snapshot that only contains the daily total, it shows that P&L and identifies the unavailable per-fill statistics.
+
 ---
 
 ## Supported Strategies
@@ -208,12 +212,14 @@ Multi-strategy mode (`STRATEGY_CONFIG_DIR`) enforces one strategy per ticker at 
 ## Verification
 
 ```bash
-pytest tests/ -v                              # 1,092 passed (2026-11-26)
+pytest tests/ -v
 pytest tests/test_multi_ticker_parity.py      # CI-enforced parity checks
 python run.py --validate-only --config <file>  # offline: no credentials, broker or network
 ```
 
-The pytest suite mocks all external integrations and needs no API keys or network access; `run.py --validate-only` is offline too: it validates the strategy config without loading `.env`, credentials or a broker (verified through the real entry point with credential and network access made to fail). `tests/test_signal_parity.py` is excluded here since it writes report files. CI runs the suite on every push/PR to `main` with dummy credentials.
+CI runs the suite on pull requests and pushes to `main` using dummy credentials. Some lifecycle tests need a loopback socket for the broker simulator. The merge that fixed restart reporting passed 1,243 tests with zero skips on December 10, 2026. [Main CI at `57d60bf`](https://github.com/bernardoguterres/AlphaLive/actions/runs/48672789156)
+
+`run.py --validate-only` checks a strategy config offline without broker credentials. The standalone `tests/test_signal_parity.py` script writes diagnostic reports when run explicitly. The pytest suite exercises cross-system signal parity through `tests/test_multi_ticker_parity.py`.
 
 ### Cross-repository regression workflow
 
