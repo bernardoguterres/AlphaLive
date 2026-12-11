@@ -311,3 +311,17 @@ def test_base_url_accepts_dashboard_form_with_v2(given, expected):
 
     cfg = BrokerConfig(api_key="k", secret_key="s", paper=True, base_url=given)
     assert cfg.base_url == expected
+
+
+def test_load_greenblatt_requires_weekly_bars(sample_strategy_dict, tmp_path):
+    config = sample_strategy_dict
+    config["strategy"] = {"name": "greenblatt_weekly", "parameters": {}}
+    path = tmp_path / "greenblatt.json"
+    config["timeframe"] = "1Week"
+    path.write_text(json.dumps(config))
+    assert load_strategy(str(path)).timeframe == "1Week"
+
+    config["timeframe"] = "1Day"
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="Greenblatt Weekly requires 1Week"):
+        load_strategy(str(path))
