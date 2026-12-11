@@ -1045,3 +1045,35 @@ class TestShadowPositionAfterProtectiveExit:
         assert result["signal"] == "HOLD"
         assert "shadow_exit" not in result
         assert engine._shadow_position is True
+
+
+def test_vwap_protective_shadow_survives_flat_ledger_restart(
+    temp_state_file, monkeypatch
+):
+    monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
+    config = _make_strategy_config(
+        "vwap_reversion", {"cooldown_days": 0, "vwap_period": 5}
+    )
+    engine = SignalEngine(config)
+    close = [100.0] * 20 + [85.0, 70.0, 110.0]
+    bars = pd.DataFrame(
+        {**{col: close for col in ("open", "high", "low", "close")}, "volume": 1000},
+        index=pd.date_range("2024-01-02 09:30", periods=len(close), freq="15min", tz=ET),
+    )
+    assert engine.generate_signal(bars.iloc[:21])["signal"] == "BUY"
+    assert engine.on_protective_exit(bars.index[20])
+
+    state = BotState(temp_state_file)
+    assert state.get_open_positions() == {}
+    state.save_engine_state(config.ticker, engine.get_state())
+    state = BotState(temp_state_file)
+    restarted = SignalEngine(config)
+    main_module._restore_engine_states([config], {config.ticker: restarted}, state)
+
+    assert engine.generate_signal(bars.iloc[:22])["signal"] == "HOLD"
+    assert restarted.generate_signal(bars.iloc[:22])["signal"] == "HOLD"
+    assert restarted.get_state()["shadow_position"] is True
+    result = restarted.generate_signal(bars)
+    assert result["signal"] == "HOLD"
+    assert result["shadow_exit"] is True
+    assert restarted.get_state()["vwap_position"] == 0
