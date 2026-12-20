@@ -154,7 +154,10 @@ def test_load_candidates_missing_or_corrupt_file(screener):
 def test_matches_alphalab_screener_on_identical_statements():
     """Cross-implementation check: same mocked fundamentals into AlphaLab's
     FundamentalScreener and this one -> same factors and ranking."""
-    lab_backend = Path(__file__).resolve().parents[2] / "AlphaLab" / "backend"
+    parent = Path(__file__).resolve().parents[2]
+    lab_backend = parent / "AlphaLab" / "backend"
+    if not lab_backend.exists() and (parent / "alphalab" / "backend").exists():
+        lab_backend = parent / "alphalab" / "backend"
     if not lab_backend.exists():
         pytest.skip("AlphaLab sibling checkout not available")
     sys.path.insert(0, str(lab_backend))
