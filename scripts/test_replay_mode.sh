@@ -20,9 +20,9 @@ echo "================================================================"
 echo ""
 
 # Check if strategy config exists
-if [ ! -f "configs/ma_crossover_AAPL_2020-2024.json" ]; then
+if [ ! -f "configs/research/ma_crossover_AAPL_2020-2024.json" ]; then
     echo "Error: Strategy config not found"
-    echo "   Please create configs/ma_crossover_AAPL_2020-2024.json first"
+    echo "   Please create configs/research/ma_crossover_AAPL_2020-2024.json first"
     exit 1
 fi
 
@@ -73,7 +73,7 @@ case $choice in
         echo ""
         echo "Running Pre-COVID simulation (2015-2019)..."
         python run.py \
-            --config configs/ma_crossover_AAPL_2020-2024.json \
+            --config configs/research/ma_crossover_AAPL_2020-2024.json \
             --replay-mode \
             --replay-start 2015-01-01 \
             --replay-end 2019-12-31 \
@@ -116,7 +116,7 @@ read -p "Press Enter to start simulation..."
 
 # Run replay mode
 python run.py \
-    --config configs/ma_crossover_AAPL_2020-2024.json \
+    --config configs/research/ma_crossover_AAPL_2020-2024.json \
     --replay-mode \
     --replay-start "$START" \
     --replay-end "$END" \
