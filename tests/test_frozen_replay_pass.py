@@ -26,11 +26,17 @@ import requests
 # Set up paths for cross-repo imports (if sibling checkout and dependencies exist)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ALPHALAB_BACKEND = (PROJECT_ROOT.parent / "AlphaLab" / "backend").resolve()
+if (
+    not ALPHALAB_BACKEND.is_dir()
+    and (PROJECT_ROOT.parent / "alphalab" / "backend").is_dir()
+):
+    ALPHALAB_BACKEND = (PROJECT_ROOT.parent / "alphalab" / "backend").resolve()
 
 try:
     if ALPHALAB_BACKEND.is_dir() and str(ALPHALAB_BACKEND) not in sys.path:
         sys.path.insert(0, str(ALPHALAB_BACKEND))
     from alphalab.api.helpers import _build_export_json, _translate_params_for_export  # type: ignore
+
     ALPHALAB_AVAILABLE = True
 except Exception:
     ALPHALAB_AVAILABLE = False
@@ -92,11 +98,58 @@ def test_real_alphalab_export_to_alphalive_loader():
     strategies_to_test = [
         ("ma_crossover", {"short_window": 20, "long_window": 50}),
         ("rsi_mean_reversion", {"period": 14, "oversold": 30, "overbought": 70}),
-        ("momentum_breakout", {"lookback": 20, "surge_pct": 1.5, "atr_period": 14, "volume_ma_period": 20}),
-        ("bollinger_breakout", {"period": 20, "std_dev": 2.0, "confirmation_bars": 2, "volume_ma_period": 20}),
-        ("bollinger_rsi_combo", {"bb_period": 20, "bb_std": 2.0, "rsi_period": 14, "rsi_oversold": 45, "rsi_overbought": 65}),
-        ("trend_adaptive_rsi", {"rsi_period": 14, "trend_lookback": 5, "uptrend_buy": 45, "uptrend_sell": 65, "downtrend_buy": 35, "downtrend_sell": 55, "range_buy": 35, "range_sell": 65}),
-        ("greenblatt_weekly", {"fast_sma": 10, "slow_sma": 50, "rsi_period": 14, "rsi_oversold": 35, "rsi_overbought": 65, "min_hold_bars": 52}),
+        (
+            "momentum_breakout",
+            {
+                "lookback": 20,
+                "surge_pct": 1.5,
+                "atr_period": 14,
+                "volume_ma_period": 20,
+            },
+        ),
+        (
+            "bollinger_breakout",
+            {
+                "period": 20,
+                "std_dev": 2.0,
+                "confirmation_bars": 2,
+                "volume_ma_period": 20,
+            },
+        ),
+        (
+            "bollinger_rsi_combo",
+            {
+                "bb_period": 20,
+                "bb_std": 2.0,
+                "rsi_period": 14,
+                "rsi_oversold": 45,
+                "rsi_overbought": 65,
+            },
+        ),
+        (
+            "trend_adaptive_rsi",
+            {
+                "rsi_period": 14,
+                "trend_lookback": 5,
+                "uptrend_buy": 45,
+                "uptrend_sell": 65,
+                "downtrend_buy": 35,
+                "downtrend_sell": 55,
+                "range_buy": 35,
+                "range_sell": 65,
+            },
+        ),
+        (
+            "greenblatt_weekly",
+            {
+                "fast_sma": 10,
+                "slow_sma": 50,
+                "rsi_period": 14,
+                "rsi_oversold": 35,
+                "rsi_overbought": 65,
+                "min_hold_bars": 52,
+            },
+        ),
     ]
 
     for strat_name, raw_params in strategies_to_test:
@@ -112,9 +165,17 @@ def test_real_alphalab_export_to_alphalive_loader():
                 "total_return_pct": 18.5,
                 "total_trades": 25,
                 "metrics": {
-                    "risk": {"sharpe_ratio": 1.45, "sortino_ratio": 1.82, "calmar_ratio": 1.20},
+                    "risk": {
+                        "sharpe_ratio": 1.45,
+                        "sortino_ratio": 1.82,
+                        "calmar_ratio": 1.20,
+                    },
                     "drawdown": {"max_drawdown_pct": -8.5},
-                    "trades": {"win_rate": 0.58, "profit_factor": 1.65, "round_trips": 25},
+                    "trades": {
+                        "win_rate": 0.58,
+                        "profit_factor": 1.65,
+                        "round_trips": 25,
+                    },
                 },
             },
             config={"app": {"version": "0.1.0"}},
@@ -194,22 +255,28 @@ def test_signal_parity_seeded_replay(capsys, monkeypatch):
 
             total_bars_compared += bars
             total_decision_bars += decisions
-            fixture_summary.append({
-                "ticker": ticker,
-                "strategy": strat_name,
-                "bars": bars,
-                "decision_bars": decisions,
-                "decision_agreement": agreement,
-                "mismatch_count": len(mismatches),
-            })
+            fixture_summary.append(
+                {
+                    "ticker": ticker,
+                    "strategy": strat_name,
+                    "bars": bars,
+                    "decision_bars": decisions,
+                    "decision_agreement": agreement,
+                    "mismatch_count": len(mismatches),
+                }
+            )
 
-            assert agreement == 1.0, f"Mismatch in {strat_name} on {ticker}: {mismatches[:1]}"
+            assert (
+                agreement == 1.0
+            ), f"Mismatch in {strat_name} on {ticker}: {mismatches[:1]}"
             assert len(mismatches) == 0
 
     assert total_bars_compared == 7000  # 7 strategies * 2 tickers * 500 bars
     assert total_decision_bars > 0
     # Print summary table for morning report
-    print(f"\n[Signal Parity Summary] Compared {total_bars_compared} bars across 14 fixtures: {total_decision_bars} decision bars, 0 mismatches.")
+    print(
+        f"\n[Signal Parity Summary] Compared {total_bars_compared} bars across 14 fixtures: {total_decision_bars} decision bars, 0 mismatches."
+    )
 
 
 # ============================================================================
@@ -225,12 +292,16 @@ class MockAlphaSignalHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({
-                "service": "alphasignal",
-                "version": "1.2.0",
-                "sentiment_contract": "2",
-                "status": "healthy",
-            }).encode())
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "service": "alphasignal",
+                        "version": "1.2.0",
+                        "sentiment_contract": "2",
+                        "status": "healthy",
+                    }
+                ).encode()
+            )
             return
 
         if self.path.startswith("/sentiment/"):
@@ -239,55 +310,75 @@ class MockAlphaSignalHandler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({
-                    "ticker": ticker,
-                    "sentiment_score": 0.65, "latest_score": 0.65,
-                    "confidence": 0.88,
-                    "sources": ["source_1"],
-                    "data_available": True,
-                    "status": "ok",
-                    "degraded": False,
-                }).encode())
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "ticker": ticker,
+                            "sentiment_score": 0.65,
+                            "latest_score": 0.65,
+                            "confidence": 0.88,
+                            "sources": ["source_1"],
+                            "data_available": True,
+                            "status": "ok",
+                            "degraded": False,
+                        }
+                    ).encode()
+                )
             elif self.mode == "breach_negative":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({
-                    "ticker": ticker,
-                    "sentiment_score": -0.75, "latest_score": -0.75,
-                    "confidence": 0.92,
-                    "sources": ["source_2"],
-                    "data_available": True,
-                    "status": "ok",
-                    "degraded": False,
-                }).encode())
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "ticker": ticker,
+                            "sentiment_score": -0.75,
+                            "latest_score": -0.75,
+                            "confidence": 0.92,
+                            "sources": ["source_2"],
+                            "data_available": True,
+                            "status": "ok",
+                            "degraded": False,
+                        }
+                    ).encode()
+                )
             elif self.mode == "stale":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({
-                    "ticker": ticker,
-                    "sentiment_score": None, "latest_score": None,
-                    "confidence": 0.0,
-                    "sources": [],
-                    "data_available": True,
-                    "status": "stale",
-                    "degraded": False,
-                }).encode())
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "ticker": ticker,
+                            "sentiment_score": None,
+                            "latest_score": None,
+                            "confidence": 0.0,
+                            "sources": [],
+                            "data_available": True,
+                            "status": "stale",
+                            "degraded": False,
+                        }
+                    ).encode()
+                )
             elif self.mode == "malformed":
                 # Contradictory fields: status=ok but data_available=False
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({
-                    "ticker": ticker,
-                    "sentiment_score": -0.5, "latest_score": -0.5,
-                    "confidence": 0.5,
-                    "sources": [],
-                    "data_available": False,
-                    "status": "ok",
-                    "degraded": False,
-                }).encode())
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "ticker": ticker,
+                            "sentiment_score": -0.5,
+                            "latest_score": -0.5,
+                            "confidence": 0.5,
+                            "sources": [],
+                            "data_available": False,
+                            "status": "ok",
+                            "degraded": False,
+                        }
+                    ).encode()
+                )
             elif self.mode == "timeout":
                 time.sleep(1.5)  # exceed 0.5s client timeout
                 self.send_response(200)
@@ -321,60 +412,85 @@ def test_alphasignal_gate_and_injected_failures(alphasignal_server):
     malformed payloads, fail policies, and protective exit bypass."""
     # 1. Valid positive sentiment (+0.65): BUY allowed
     MockAlphaSignalHandler.mode = "valid_positive"
-    client = AlphaSignalClient(base_url=alphasignal_server, timeout_seconds=1.0, fail_policy="open")
-    allowed, pred = asyncio.run(client.is_execution_allowed("AAPL", intended_direction=2))
+    client = AlphaSignalClient(
+        base_url=alphasignal_server, timeout_seconds=1.0, fail_policy="open"
+    )
+    allowed, pred = asyncio.run(
+        client.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed is True
     assert pred["gate_status"] == GATE_STATUS_AVAILABLE_PASS
 
     # 2. Threshold breach (-0.75 < -0.3): BUY blocked
     MockAlphaSignalHandler.mode = "breach_negative"
-    allowed, pred = asyncio.run(client.is_execution_allowed("AAPL", intended_direction=2))
+    allowed, pred = asyncio.run(
+        client.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed is False
     assert pred["gate_status"] == GATE_STATUS_AVAILABLE_BLOCK
 
     # 3. Timeout with fail_open vs fail_closed
     MockAlphaSignalHandler.mode = "timeout"
-    client_open = AlphaSignalClient(base_url=alphasignal_server, timeout_seconds=0.2, fail_policy="open")
-    allowed_open, pred_open = asyncio.run(client_open.is_execution_allowed("AAPL", intended_direction=2))
+    client_open = AlphaSignalClient(
+        base_url=alphasignal_server, timeout_seconds=0.2, fail_policy="open"
+    )
+    allowed_open, pred_open = asyncio.run(
+        client_open.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed_open is True
     assert pred_open["gate_status"] == GATE_STATUS_ERROR_BYPASS
     assert pred_open["fail_policy"] == "open"
 
-    client_closed = AlphaSignalClient(base_url=alphasignal_server, timeout_seconds=0.2, fail_policy="closed")
-    allowed_closed, pred_closed = asyncio.run(client_closed.is_execution_allowed("AAPL", intended_direction=2))
+    client_closed = AlphaSignalClient(
+        base_url=alphasignal_server, timeout_seconds=0.2, fail_policy="closed"
+    )
+    allowed_closed, pred_closed = asyncio.run(
+        client_closed.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed_closed is False
     assert pred_closed["gate_status"] == GATE_STATUS_ERROR_BYPASS
     assert pred_closed["fail_policy"] == "closed"
 
     # 4. Stale data with fail_open vs fail_closed
     MockAlphaSignalHandler.mode = "stale"
-    allowed_stale_open, pred_stale_open = asyncio.run(client_open.is_execution_allowed("AAPL", intended_direction=2))
+    allowed_stale_open, pred_stale_open = asyncio.run(
+        client_open.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed_stale_open is True
     assert pred_stale_open["gate_status"] == GATE_STATUS_STALE_BYPASS
     assert pred_stale_open["fail_policy"] == "open"
 
-    allowed_stale_closed, pred_stale_closed = asyncio.run(client_closed.is_execution_allowed("AAPL", intended_direction=2))
+    allowed_stale_closed, pred_stale_closed = asyncio.run(
+        client_closed.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed_stale_closed is False
     assert pred_stale_closed["gate_status"] == GATE_STATUS_STALE_BYPASS
     assert pred_stale_closed["fail_policy"] == "closed"
 
     # 5. Malformed payload with fail_open vs fail_closed
     MockAlphaSignalHandler.mode = "malformed"
-    allowed_mal_open, pred_mal_open = asyncio.run(client_open.is_execution_allowed("AAPL", intended_direction=2))
+    allowed_mal_open, pred_mal_open = asyncio.run(
+        client_open.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed_mal_open is True
     assert pred_mal_open["gate_status"] == GATE_STATUS_INVALID_RESPONSE_BYPASS
     assert pred_mal_open["fail_policy"] == "open"
 
-    allowed_mal_closed, pred_mal_closed = asyncio.run(client_closed.is_execution_allowed("AAPL", intended_direction=2))
+    allowed_mal_closed, pred_mal_closed = asyncio.run(
+        client_closed.is_execution_allowed("AAPL", intended_direction=2)
+    )
     assert allowed_mal_closed is False
     assert pred_mal_closed["gate_status"] == GATE_STATUS_INVALID_RESPONSE_BYPASS
     assert pred_mal_closed["fail_policy"] == "closed"
 
     # 6. Exit bypass: SELL (direction=1)
     MockAlphaSignalHandler.mode = "breach_negative"
-    allowed_exit, pred_exit = asyncio.run(run_pre_execution_checks(client_closed, "AAPL", signal_direction=1))
+    allowed_exit, pred_exit = asyncio.run(
+        run_pre_execution_checks(client_closed, "AAPL", signal_direction=1)
+    )
     assert allowed_exit is True
     assert pred_exit["gate_status"] == "neutral_bypass"
+
 
 # ============================================================================
 # Section 4: Multi-Session Replay with AlpacaSim & Crash Recovery
@@ -433,7 +549,9 @@ def create_order_environment(sim_url: str, state_path: Path):
     assert broker.connect()
     state = BotState(str(state_path), exclusive=False)
     g = GlobalRiskManager(bot_state=state)
-    rm = RiskManager(sc.risk, sc.execution, sc.strategy.name, sc.safety_limits, global_risk=g)
+    rm = RiskManager(
+        sc.risk, sc.execution, sc.strategy.name, sc.safety_limits, global_risk=g
+    )
     rm.attach_state(state, "AAPL")
     g.register_strategy("AAPL", rm)
     om = OrderManager(broker, rm, sc, notifier=None, dry_run=False, state=state)
@@ -452,14 +570,24 @@ def run_multi_session_replay(state_file: Path, sim: AlpacaSim) -> Dict[str, Any]
     # --- SESSION 1: Clean Order Submission & Fill ---
     t0 = time.perf_counter()
     om, rm, state, broker = create_order_environment(sim.url, state_file)
-    res = om.execute_signal("AAPL", {"signal": "BUY", "reason": "entry"}, current_price=150.0, account_equity=100000.0, current_positions_count=0, total_portfolio_positions=0)
+    res = om.execute_signal(
+        "AAPL",
+        {"signal": "BUY", "reason": "entry"},
+        current_price=150.0,
+        account_equity=100000.0,
+        current_positions_count=0,
+        total_portfolio_positions=0,
+    )
     latencies.append(time.perf_counter() - t0)
 
     assert res["status"] == "success"
     coid_1 = sim.client_ids()[-1]
     req_qty = float(res["requested_qty"])
     # Simulate broker fill
-    requests.post(sim.url + "/sim/fill", json={"client_order_id": coid_1, "qty": req_qty, "price": 150.0})
+    requests.post(
+        sim.url + "/sim/fill",
+        json={"client_order_id": coid_1, "qty": req_qty, "price": 150.0},
+    )
     om.sync_open_intents()
 
     pos1 = state.get_open_positions().get("AAPL", {})
@@ -469,9 +597,15 @@ def run_multi_session_replay(state_file: Path, sim: AlpacaSim) -> Dict[str, Any]
     # --- SESSION 2: Crash after Intent Persistence, then Restart ---
     # Manually create intent simulating crash in INTENT_SUBMITTING
     simulated_intent = state.create_submission_intent(
-        ticker="AAPL", side="BUY", qty=10.0, order_type="market", strategy_name="ma_crossover"
+        ticker="AAPL",
+        side="BUY",
+        qty=10.0,
+        order_type="market",
+        strategy_name="ma_crossover",
     )
-    state.update_submission_intent(simulated_intent["intent_id"], status=INTENT_SUBMITTING)
+    state.update_submission_intent(
+        simulated_intent["intent_id"], status=INTENT_SUBMITTING
+    )
     saved_coid = simulated_intent["client_order_id"]
 
     # Process "dies" -> state persisted to disk
@@ -500,9 +634,17 @@ def run_multi_session_replay(state_file: Path, sim: AlpacaSim) -> Dict[str, Any]
 
     # Bot had saved intent as SUBMITTING with that client_order_id before crash
     crash_intent = state2.create_submission_intent(
-        ticker="AAPL", side="BUY", qty=10.0, order_type="market", strategy_name="ma_crossover"
+        ticker="AAPL",
+        side="BUY",
+        qty=10.0,
+        order_type="market",
+        strategy_name="ma_crossover",
     )
-    state2.update_submission_intent(crash_intent["intent_id"], status=INTENT_SUBMITTING, client_order_id=accepted_order_coid)
+    state2.update_submission_intent(
+        crash_intent["intent_id"],
+        status=INTENT_SUBMITTING,
+        client_order_id=accepted_order_coid,
+    )
     state2.save()
     del om2, rm2, state2, broker2
 
@@ -515,7 +657,10 @@ def run_multi_session_replay(state_file: Path, sim: AlpacaSim) -> Dict[str, Any]
     assert reconciled_intent["broker_order_id"] == sim_order.id
 
     # Fill the accepted order
-    requests.post(sim.url + "/sim/fill", json={"client_order_id": accepted_order_coid, "qty": 10.0, "price": 152.0})
+    requests.post(
+        sim.url + "/sim/fill",
+        json={"client_order_id": accepted_order_coid, "qty": 10.0, "price": 152.0},
+    )
     om3.sync_open_intents()
     pos3 = state3.get_open_positions().get("AAPL", {})
     assert pos3.get("qty") == req_qty + 10.0
@@ -528,7 +673,10 @@ def run_multi_session_replay(state_file: Path, sim: AlpacaSim) -> Dict[str, Any]
 
     assert close_res["fill_status"] == INTENT_SUBMITTED
     close_coid = sim.client_ids()[-1]
-    requests.post(sim.url + "/sim/fill", json={"client_order_id": close_coid, "qty": req_qty + 10.0, "price": 160.0})
+    requests.post(
+        sim.url + "/sim/fill",
+        json={"client_order_id": close_coid, "qty": req_qty + 10.0, "price": 160.0},
+    )
     om3.sync_open_intents()
 
     # Final positions and ledger verification
