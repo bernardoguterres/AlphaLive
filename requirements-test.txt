@@ -2,5 +2,5 @@
 # install requirements.txt only); CI installs this file after requirements.txt.
 hypothesis==6.170.15
 # pytest.ini sets asyncio_mode=auto: without this plugin async tests are skipped.
-# 0.24.x supports pytest 8.2 and the asyncio_default_fixture_loop_scope option.
-pytest-asyncio==0.24.0
+# 1.x is required by pytest 9 and supports the asyncio_default_fixture_loop_scope option.
+pytest-asyncio==1.5.0
