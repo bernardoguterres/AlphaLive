@@ -220,9 +220,11 @@ class ReplaySimulator:
                     # previous close (AlphaLab: exit decided on bar t = D-1,
                     # filled at D's open), so stamp it just before today's
                     # bar - today's bar then counts as the first bar after.
-                    signal_engine.sync_position(False)
-                    signal_engine.mark_protective_exit(
-                        pd.Timestamp(current_date).normalize() - pd.Timedelta(seconds=1)
+                    # Stateful strategies keep their own position state until
+                    # their own exit, so no re-entry before then.
+                    signal_engine.on_protective_exit(
+                        pd.Timestamp(current_date).normalize() - pd.Timedelta(seconds=1),
+                        confirmed_flat=True,
                     )
 
             # Execute entry signal if BUY and no position
