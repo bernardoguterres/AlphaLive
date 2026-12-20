@@ -11,6 +11,8 @@ from pathlib import Path
 import yaml
 
 SIGNAL_ROOT = Path(__file__).resolve().parents[2] / "AlphaSignal"
+if not SIGNAL_ROOT.is_dir() and SIGNAL_ROOT.with_name("alphasignal").is_dir():
+    SIGNAL_ROOT = SIGNAL_ROOT.with_name("alphasignal")
 
 
 def check_readiness(database, tickers, as_of, freshness_days):
