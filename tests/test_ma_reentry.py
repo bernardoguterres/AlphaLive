@@ -143,9 +143,10 @@ def test_state_round_trip(sample_strategy_dict):
 
 
 # ------------------------------------------------------------ cross-repo parity
-ALPHALAB_BACKEND = (
-    Path(__file__).resolve().parent.parent.parent / "AlphaLab" / "backend"
-).resolve()
+_PARENT = Path(__file__).resolve().parent.parent.parent
+ALPHALAB_BACKEND = (_PARENT / "AlphaLab" / "backend").resolve()
+if not ALPHALAB_BACKEND.is_dir() and (_PARENT / "alphalab" / "backend").is_dir():
+    ALPHALAB_BACKEND = (_PARENT / "alphalab" / "backend").resolve()
 try:
     if ALPHALAB_BACKEND.is_dir() and str(ALPHALAB_BACKEND) not in sys.path:
         sys.path.insert(0, str(ALPHALAB_BACKEND))

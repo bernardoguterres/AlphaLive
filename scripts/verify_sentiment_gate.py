@@ -11,7 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 LIVE = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(LIVE), str(LIVE.parent / "AlphaSignal")]
+_SIGNAL = LIVE.parent / "AlphaSignal"
+if not _SIGNAL.is_dir() and (LIVE.parent / "alphasignal").is_dir():
+    _SIGNAL = LIVE.parent / "alphasignal"
+sys.path[:0] = [str(LIVE), str(_SIGNAL)]
 
 import httpx
 

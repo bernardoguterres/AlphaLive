@@ -9,7 +9,10 @@ import numpy as np
 import pandas as pd
 
 LIVE = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(LIVE), str(LIVE.parent / "AlphaLab" / "backend")]
+_LAB = LIVE.parent / "AlphaLab"
+if not _LAB.is_dir() and (LIVE.parent / "alphalab").is_dir():
+    _LAB = LIVE.parent / "alphalab"
+sys.path[:0] = [str(LIVE), str(_LAB / "backend")]
 
 from alphalab.api.routes import create_app
 from alphalive.config import load_strategy

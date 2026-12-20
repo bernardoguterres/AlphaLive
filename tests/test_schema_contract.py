@@ -25,7 +25,10 @@ from pathlib import Path
 
 import pytest
 
-_ALPHALAB_BACKEND = Path(__file__).resolve().parents[2] / "AlphaLab" / "backend"
+_PARENT = Path(__file__).resolve().parents[2]
+_ALPHALAB_BACKEND = _PARENT / "AlphaLab" / "backend"
+if not _ALPHALAB_BACKEND.is_dir() and (_PARENT / "alphalab" / "backend").is_dir():
+    _ALPHALAB_BACKEND = _PARENT / "alphalab" / "backend"
 
 if not _ALPHALAB_BACKEND.is_dir():
     pytest.skip(

@@ -13,6 +13,17 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 WORKSPACE = Path(__file__).resolve().parents[2]
+
+
+def workspace_path(relative):
+    """Path under WORKSPACE; a repo folder may be lowercase (fresh clone after the rename)."""
+    first, *rest = Path(relative).parts
+    root = WORKSPACE / first
+    if not root.is_dir() and (WORKSPACE / first.lower()).is_dir():
+        root = WORKSPACE / first.lower()
+    return root.joinpath(*rest)
+
+
 ANCHORS = {
     "AlphaLab": (
         "backend/alphalab/api/routes.py",
@@ -140,7 +151,7 @@ def checks(profile):
             quick_files if profile == "quick" else (str(Path(quick_files[0]).parent),)
         )
         yield name, directory, ("-q", "--tb=short", *files)
-    npm = ("npm", "--prefix", str(WORKSPACE / frontend))
+    npm = ("npm", "--prefix", str(workspace_path(frontend)))
     if profile == "full":
         yield "frontend-lint", frontend, (*npm, "run", "lint")
         yield "frontend-types", frontend, (*npm, "run", "typecheck")
@@ -180,7 +191,7 @@ def require_git_root(directory, root):
 
 
 def git_metadata(repo):
-    root = WORKSPACE / repo
+    root = workspace_path(repo)
     require_git_root(root, root)
     anchors = ANCHORS[repo]
     index = set(git_read(root, "ls-files", "--", *anchors).splitlines())
@@ -260,11 +271,11 @@ def validate_imports(name, modules, *, required=True):
             raise ValueError(f"missing checkout file for module {module}")
         exact = MODULE_FILES.get(module)
         if exact:
-            expected = WORKSPACE / exact
+            expected = workspace_path(exact)
             matches = origin == str(expected) and expected.is_file()
             paths = [expected]
         else:
-            expected = WORKSPACE / PRODUCT_ROOTS[module.split(".", 1)[0]]
+            expected = workspace_path(PRODUCT_ROOTS[module.split(".", 1)[0]])
             namespace = isinstance(origin, list)
             entries = origin if namespace else [origin]
             paths = [Path(entry) for entry in entries]
@@ -346,8 +357,8 @@ def pytest_counts(report_path):
 
 def validate_pytest_cases(name, cases):
     directory, required_files = PYTEST_SUITES[name]
-    repo = WORKSPACE / Path(directory).parts[0]
-    cwd = WORKSPACE / directory
+    repo = workspace_path(Path(directory).parts[0])
+    cwd = workspace_path(directory)
     executed = {}
     for case in cases:
         path = repo / case.attrib["file"]
@@ -488,7 +499,7 @@ def validate_python_evidence(name, evidence):
 
 
 def run_check(name, relative_dir, command, out_dir, timeout):
-    directory = WORKSPACE / relative_dir
+    directory = workspace_path(relative_dir)
     result_path = None
     evidence_path = None
     if name in PYTEST_SUITES or name in SMOKE_SCRIPTS:
@@ -504,7 +515,7 @@ def run_check(name, relative_dir, command, out_dir, timeout):
             name,
             str(evidence_path),
             *command,
-            f"--rootdir={WORKSPACE / Path(relative_dir).parts[0]}",
+            f"--rootdir={workspace_path(Path(relative_dir).parts[0])}",
             "-o",
             "junit_family=xunit1",
             f"--junitxml={result_path}",
@@ -642,10 +653,10 @@ def main():
         for directory in dict.fromkeys(directory for _, directory, _ in planned_checks):
             if directory not in ANCHORS:
                 require_git_root(
-                    WORKSPACE / directory, WORKSPACE / Path(directory).parts[0]
+                    workspace_path(directory), workspace_path(Path(directory).parts[0])
                 )
         for script in SMOKE_SCRIPTS.values():
-            path = WORKSPACE / "AlphaLive" / script
+            path = workspace_path("AlphaLive") / script
             if path.resolve() != path or not path.is_file():
                 raise ValueError(f"expected a local smoke script at {path}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
