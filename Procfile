@@ -1,1 +1,1 @@
-worker: python run.py --config configs/strategy.json
+worker: python run.py
