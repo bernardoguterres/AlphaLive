@@ -26,6 +26,8 @@ import requests
 # Set up paths for cross-repo imports (if sibling checkout and dependencies exist)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ALPHALAB_BACKEND = (PROJECT_ROOT.parent / "AlphaLab" / "backend").resolve()
+if not ALPHALAB_BACKEND.is_dir() and (PROJECT_ROOT.parent / "alphalab" / "backend").is_dir():
+    ALPHALAB_BACKEND = (PROJECT_ROOT.parent / "alphalab" / "backend").resolve()
 
 try:
     if ALPHALAB_BACKEND.is_dir() and str(ALPHALAB_BACKEND) not in sys.path:
