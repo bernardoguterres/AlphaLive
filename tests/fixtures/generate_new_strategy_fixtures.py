@@ -12,6 +12,8 @@ from pathlib import Path
 
 ALPHALIVE_ROOT = Path(__file__).parent.parent.parent
 ALPHALAB_BACKEND = ALPHALIVE_ROOT.parent / "AlphaLab" / "backend"
+if not ALPHALAB_BACKEND.is_dir() and (ALPHALIVE_ROOT.parent / "alphalab" / "backend").is_dir():
+    ALPHALAB_BACKEND = ALPHALIVE_ROOT.parent / "alphalab" / "backend"
 FIXTURES_DIR = Path(__file__).parent
 
 sys.path.insert(0, str(ALPHALAB_BACKEND))
