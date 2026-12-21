@@ -1,6 +1,6 @@
 # AlphaLive
 
-AlphaLive is a Python execution and risk-management engine for systematic trading strategies. It loads schema-compatible strategy configurations exported from [AlphaLab](https://github.com/bernardoguterres/AlphaLab), independently regenerates trading signals from live market data, applies layered risk controls, optionally consults an AlphaSignal sentiment service, and routes approved orders through an Alpaca broker adapter. Its strongest engineering features are durable order-submission intents that survive crashes and restarts, reconciliation against the broker's actual positions, drift detection, per-timeframe scheduling, and operational controls (Telegram, a pause/resume kill switch, a monitoring dashboard).
+AlphaLive is a Python execution and risk-management engine for systematic trading strategies. It loads schema-compatible strategy configurations exported from [AlphaLab](https://github.com/bernardoguterres/alphalab), independently regenerates trading signals from live market data, applies layered risk controls, optionally consults an AlphaSignal sentiment service, and routes approved orders through an Alpaca broker adapter. Its strongest engineering features are durable order-submission intents that survive crashes and restarts, reconciliation against the broker's actual positions, drift detection, per-timeframe scheduling, and operational controls (Telegram, a pause/resume kill switch, a monitoring dashboard).
 
 **This is a working prototype, not a system that has been validated through a real Alpaca paper-account runtime or with real money.** Exercised so far: config loading/validation against real AlphaLab exports (`run.py --validate-only`); signal generation cross-checked against AlphaLab on historical fixtures; risk management, state persistence, and reconciliation against a mocked broker; the AlphaSignal gate against a running instance over real HTTP calls (fail-open confirmed for timeout/no-data, blocking confirmed for threshold-breaching sentiment). Not exercised: a real paper-account runtime, long-duration unattended operation, any Railway deployment, or real-money trading (see [Known Limitations](#known-limitations)). Treat everything below as implemented and tested in isolation, not proven in production.
 
@@ -171,7 +171,7 @@ AlphaLive implements execution logic rather than claiming profitable performance
 **Prerequisites:** Python 3.11+, an Alpaca paper trading account (free), optionally a Telegram bot.
 
 ```bash
-git clone https://github.com/bernardoguterres/AlphaLive.git
+git clone https://github.com/bernardoguterres/alphalive.git
 cd AlphaLive
 pip install -r requirements.txt
 cp .env.example .env   # add ALPACA_API_KEY / ALPACA_SECRET_KEY
@@ -217,7 +217,7 @@ pytest tests/test_multi_ticker_parity.py      # CI-enforced parity checks
 python run.py --validate-only --config <file>  # offline: no credentials, broker or network
 ```
 
-CI runs the suite on pull requests and pushes to `main` using dummy credentials. Some lifecycle tests need a loopback socket for the broker simulator. The merge that fixed restart reporting passed 1,243 tests with zero skips on December 10, 2026. [Main CI at `57d60bf`](https://github.com/bernardoguterres/AlphaLive/actions/runs/48672789156)
+CI runs the suite on pull requests and pushes to `main` using dummy credentials. Some lifecycle tests need a loopback socket for the broker simulator. The merge that fixed restart reporting passed 1,243 tests with zero skips on December 10, 2026. [Main CI at `57d60bf`](https://github.com/bernardoguterres/alphalive/actions/runs/48672789156)
 
 `run.py --validate-only` checks a strategy config offline without broker credentials. The standalone `tests/test_signal_parity.py` script writes diagnostic reports when run explicitly. The pytest suite exercises cross-system signal parity through `tests/test_multi_ticker_parity.py`.
 
