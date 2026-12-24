@@ -1090,7 +1090,14 @@ class BotState:
         entry = self.state.get("judged_bars", {}).get(ticker)
         if not isinstance(entry, dict) or entry.get("strategy") != strategy:
             return None
-        return entry.get("bar")
+        bar = entry.get("bar")
+        try:
+            if datetime.fromisoformat(bar).tzinfo is not None:
+                return bar
+        except (TypeError, ValueError):
+            pass
+        logger.error(f"{ticker}: unreadable time of the last judged bar: {bar!r}")
+        return None
 
     @_synchronized
     def set_judged_bar(self, ticker: str, strategy: str, bar: str) -> None:
