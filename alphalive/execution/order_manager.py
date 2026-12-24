@@ -58,7 +58,18 @@ _BROKER_STATUS_TO_INTENT_STATUS = {
     "accepted_for_bidding": INTENT_SUBMITTED,
     "held": INTENT_SUBMITTED,
     "pending_cancel": INTENT_SUBMITTED,
+    # Still open at the broker, though it may not execute for a while.
+    "pending_replace": INTENT_SUBMITTED,
+    "done_for_day": INTENT_SUBMITTED,
+    "suspended": INTENT_SUBMITTED,
+    "stopped": INTENT_SUBMITTED,
+    "calculated": INTENT_SUBMITTED,
 }
+
+# A market sell normally fills within seconds. After this long it is reported.
+UNSOLD_ALERT_S = 180
+# A position report can lag this long behind a filled order without an alert.
+POSITION_LAG_S = 60
 
 
 def _map_broker_order_status(status: Optional[str]) -> Optional[str]:
@@ -820,6 +831,8 @@ class OrderManager:
                 return None
             self.risk.record_fill_result(fill)
         # Global stats count completed round trips, not individual fill reports.
+        if fill.get("round_trip_closed"):
+            self._alerted_at.clear()  # problems of the next position are new ones
         if self.risk.global_risk is not None and fill.get("round_trip_closed"):
             self.risk.global_risk.record_trade(
                 strategy_name=self.config.strategy.name,
@@ -878,9 +891,20 @@ class OrderManager:
             return intent if intent and could_be_working(intent) else None
 
         sell = working("SELL")
-        if sell is not None and sell.get("order_type") == "limit":
+        # While another thread is still sending the order there is nothing to
+        # cancel yet, and looking for it would only mark it as lost.
+        if (
+            sell is not None
+            and sell.get("order_type") == "limit"
+            and sell["status"] != INTENT_SUBMITTING
+        ):
             self._cancel_working_order(sell, f"protective close: {reason}")
-            sell = self.state.get_submission_intent(sell["intent_id"])
+            for attempt in range(3):
+                sell = self.state.get_submission_intent(sell["intent_id"])
+                if attempt == 2 or not could_be_working(sell):
+                    break
+                time.sleep(1)  # the cancellation can take a moment
+                self._reconcile_intent(sell)
             if sell["status"] in TERMINAL_INTENT_STATUSES:
                 # Close only what the order left, and only once the broker's
                 # position agrees; otherwise the next check does it.
@@ -894,6 +918,18 @@ class OrderManager:
                         sell = None
                 except Exception as e:
                     logger.error(f"Could not confirm the {ticker} position: {e}")
+                if sell is not None and left > QTY_TOLERANCE:
+                    detail = (
+                        "the strategy's limit sell is cancelled, but the position "
+                        "is not confirmed yet; no sell order is working"
+                    )
+                    logger.warning(f"Close for {ticker} blocked: {detail} ({reason})")
+                    return {
+                        "status": "blocked",
+                        "order_id": sell.get("broker_order_id"),
+                        "reason": f"{reason} ({detail})",
+                        "fill_status": sell["status"],
+                    }
         initial_buy = working("BUY") if sell is None else None
         unresolved = sell or initial_buy
         if unresolved is not None and unresolved["status"] == INTENT_UNCERTAIN:
@@ -1017,16 +1053,44 @@ class OrderManager:
         self._alerted_at[key] = now
         return True
 
-    def _alert_stuck_close(self, intent: Dict[str, Any], detail: str) -> None:
-        """Tell the operator, once, that a ticker is locked."""
-        if self.notifier is None or intent.get("alerted"):
+    def _alert_stuck_close(
+        self, intent: Dict[str, Any], detail: str, remedy: str
+    ) -> None:
+        """Tell the operator, once per `detail`, that a ticker is locked."""
+        if self.notifier is None or intent.get("alerted") == detail:
             return
-        self.state.update_submission_intent(intent["intent_id"], alerted=True)
+        self.state.update_submission_intent(intent["intent_id"], alerted=detail)
+        self.alert_due(f"unsold {intent['ticker']}")  # not a second one from there
         self.notifier.send_error_alert(
             f"⛔ {intent['ticker']} is locked: {detail}. No order is sent for it, "
-            f"its stop-loss included, until the broker's numbers agree. Check the "
-            f"position at Alpaca; scripts/release_quarantine.py releases the lock."
+            f"its stop-loss included. Check the position at Alpaca. {remedy}"
         )
+
+    def _report_unsold(self, ticker: str, reason: str, result: Dict[str, Any]) -> None:
+        """Tell the operator, hourly, about a position that should have been
+        sold minutes ago. Nothing else protects it in the meantime."""
+        status = result["status"]
+        if (
+            self.notifier is None
+            or self.state is None
+            or status not in ("blocked", "pending", "partial")
+        ):
+            return
+        now = datetime.now(ET)
+        ages = [
+            (now - datetime.fromisoformat(i["created_at"])).total_seconds()
+            for i in self.state.list_open_intents()
+            if i["ticker"] == ticker and (i["side"] != "BUY" or status == "blocked")
+        ]
+        if max(ages, default=0) < UNSOLD_ALERT_S:
+            return
+        if self.alert_due(f"unsold {ticker}"):
+            self.notifier.send_error_alert(
+                f"⛔ {ticker}: the position is not sold yet, although it should be "
+                f"({reason}). An order from {max(ages) / 60:.0f} minutes ago is "
+                f"{result.get('fill_status') or status}. No second sell is sent. "
+                f"Check the order and the position at Alpaca."
+            )
 
     def sync_open_intents(self) -> List[Dict[str, Any]]:
         """Reconcile every open intent for this manager's ticker against the
@@ -1042,7 +1106,10 @@ class OrderManager:
                 continue
             try:
                 if intent["side"] == "CLOSE":
-                    res = self._reconcile_open_close_intent(intent)
+                    # The order is finished before its remainder is confirmed.
+                    # No other thread may size a sell in between.
+                    with self._decision_lock:
+                        res = self._reconcile_open_close_intent(intent)
                 else:
                     res = self._reconcile_intent(intent)
             except Exception as e:
@@ -1655,7 +1722,12 @@ class OrderManager:
         sign = 1 if side.upper() == "BUY" else -1
         price = current_price * (1 + sign * offset_pct / 100)
         # Alpaca refuses prices with more than 2 decimals (4 below $1).
-        return round(price, 2 if price >= 1 else 4)
+        decimals = 2 if price >= 1 else 4
+        limit = round(price, decimals)
+        if (limit - current_price) * sign < 0:
+            # Rounding ate the offset: the order would rest instead of filling.
+            limit = round(limit + sign * 10**-decimals, decimals)
+        return limit
 
     def check_exits(
         self, positions: List[Dict[str, Any]], current_prices: Dict[str, float]
@@ -1853,7 +1925,11 @@ class OrderManager:
                     f"position of {actual_qty} - contradictory. "
                     f"Quarantining; never auto-submitting a corrective order."
                 )
-                self._alert_stuck_close(existing, "the position is short")
+                self._alert_stuck_close(
+                    existing,
+                    "the position is short",
+                    "The lock ends when no short position is left.",
+                )
                 return {
                     "outcome": "quarantine",
                     "detail": "position reversed to short after a reported full fill",
@@ -1881,12 +1957,21 @@ class OrderManager:
                 f"simply be stale) or operator review, never an automatic "
                 f"corrective order."
             )
-            if existing["status"] == INTENT_UNCERTAIN:
-                # Not the first look: more than a position that lags behind.
+            now = datetime.now(ET)
+            since = existing.get("not_flat_since")
+            if since is None:
+                self.state.update_submission_intent(
+                    existing["intent_id"], not_flat_since=now.isoformat()
+                )
+            elif (
+                now - datetime.fromisoformat(since)
+            ).total_seconds() >= POSITION_LAG_S:
                 self._alert_stuck_close(
                     existing,
                     f"the sell of {requested_qty} is filled but Alpaca still "
                     f"reports {actual_qty} shares",
+                    "If the shares are really there, sell them by hand; the lock "
+                    "ends when Alpaca reports no position.",
                 )
             return {
                 "outcome": "quarantine",
@@ -1954,6 +2039,8 @@ class OrderManager:
                 quarantine_intent,
                 f"after a partly filled sell {expected_remaining} shares should be "
                 f"left, but Alpaca reports {actual_qty}",
+                "Then stop the bot and release the lock with "
+                "scripts/release_quarantine.py.",
             )
             return {
                 "outcome": "quarantine",
@@ -2016,6 +2103,7 @@ class OrderManager:
         with self._decision_lock:
             prepared = self._prepare_close(ticker, reason)
         if isinstance(prepared, dict):
+            self._report_unsold(ticker, reason, prepared)
             return prepared
         return self._send_close(ticker, reason, *prepared)
 
@@ -2232,7 +2320,8 @@ class OrderManager:
                         filled_price,
                     )
             logger.error(f"Failed to close position {ticker}: {e}", exc_info=True)
-            if self.notifier and self.alert_due(f"close failed {ticker}"):
+            kind = f"{type(e).__name__} {getattr(e, 'status_code', '')}"
+            if self.notifier and self.alert_due(f"close failed {ticker} {kind}"):
                 self.notifier.send_error_alert(
                     f"❌ Failed to close position: {ticker} - {str(e)}"
                 )

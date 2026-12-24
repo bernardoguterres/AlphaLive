@@ -9,11 +9,14 @@ fill / reject / cancel / timeout explicitly. Real RiskManager and a real
 BotState on a tmp file are used throughout. No network beyond 127.0.0.1.
 """
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from threading import Event, get_ident
@@ -26,10 +29,10 @@ import requests
 
 from alphalive import main
 from alphalive.broker.alpaca_broker import AlpacaBroker
+from alphalive.broker.base_broker import OrderError
 from alphalive.execution.order_manager import OrderManager
 from alphalive.execution.risk_manager import GlobalRiskManager, RiskManager
 from alphalive.state import BotState, StateLockError
-from alphalive.utils import retry
 from alphalive.strategy_schema import StrategySchema
 from alphalive.utils import retry
 from tests.broker_sim.alpaca_sim import AlpacaSim
@@ -2391,6 +2394,187 @@ def test_stop_loss_finds_a_sell_whose_answer_was_lost(
     om.sync_open_intents()
     _exit_check(om, rm, state, market_data)
     assert [o["qty"] for o in _sells(sim)] == [100.0, 100.0 - filled]
+
+
+@contextlib.contextmanager
+def _minutes_later(monkeypatch, minutes):
+    """Order-manager and state clocks moved forward."""
+    clock = Mock(wraps=datetime)
+    clock.now.side_effect = lambda tz=None: (
+        datetime.now(tz) + pd.Timedelta(minutes=minutes)
+    )
+    with monkeypatch.context() as m:
+        m.setattr("alphalive.execution.order_manager.datetime", clock)
+        yield
+
+
+@pytest.mark.parametrize("problem", ["404", "suspended", "stopped", "done_for_day"])
+@pytest.mark.parametrize("side", ["CLOSE", "SELL"])
+def test_position_that_cannot_be_sold_is_reported(
+    sim, tmp_path, monkeypatch, problem, side
+):
+    """The price was below the stop for hours, nothing was sold, and nobody was
+    told: these answers only led to a log line."""
+    om, rm, state, market_data = _held(sim, tmp_path)
+    if side == "CLOSE":
+        om.close_position("AAPL", "stop loss")
+    else:
+        submit(om, SELL)
+    if problem == "404":
+        ctl(sim, "fault", path="/v2/orders", method="GET", mode="error404", count=999)
+    else:
+        ctl(sim, "status", client_order_id=last_coid(sim), status=problem)
+    om.sync_open_intents()
+    _exit_check(om, rm, state, market_data)
+    om.notifier.send_error_alert.assert_not_called()  # may still fill
+
+    for minute in (5, 10, 15, 70):
+        with _minutes_later(monkeypatch, minute):
+            om.sync_open_intents()
+            _exit_check(om, rm, state, market_data)
+    assert len(_sells(sim)) == 1  # never a second sell for the same shares
+    alerts = [c[0][0] for c in om.notifier.send_error_alert.call_args_list]
+    assert len(alerts) == 2  # at 5 minutes, and an hour later
+    assert "AAPL" in alerts[0] and "not sold" in alerts[0]
+
+
+def test_filled_close_with_a_lagging_position_is_not_reported_at_once(
+    sim, tmp_path, monkeypatch
+):
+    """The answer to the close got lost, so the order was already "uncertain"
+    when the bot first looked."""
+    om, rm, state, _ = _held(sim, tmp_path)
+    om.close_position("AAPL", "stop loss")
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=50.0)
+    intent = state.get_open_intent("AAPL", "CLOSE")
+    state.update_submission_intent(intent["intent_id"], status="uncertain")
+    held = SimpleNamespace(qty=100.0, side="long")
+    monkeypatch.setattr(om.broker, "get_position", lambda _: held)
+    om.sync_open_intents()
+    om.notifier.send_error_alert.assert_not_called()
+
+    with _minutes_later(monkeypatch, 3):
+        om.sync_open_intents()
+        om.sync_open_intents()
+    (alert,) = om.notifier.send_error_alert.call_args_list
+    assert "still reports 100" in alert[0][0]
+    # The script lists only quarantine records, not this one.
+    assert "release_quarantine" not in alert[0][0]
+    monkeypatch.setattr(om.broker, "get_position", lambda _: None)
+    om.sync_open_intents()
+    assert state.get_open_intent("AAPL", "CLOSE") is None
+
+
+def test_failed_close_is_reported_again_for_a_new_position_or_error(
+    sim, tmp_path, monkeypatch
+):
+    om, rm, state, _ = _held(sim, tmp_path)
+    place, errors = om._place_with_retry, []
+    monkeypatch.setattr(
+        om,
+        "_place_with_retry",
+        lambda *a, **k: (_ for _ in ()).throw(errors[0]) if errors else place(*a, **k),
+    )
+    alerts = om.notifier.send_error_alert
+    errors[:] = [OrderError("market is closed", status_code=422)]
+    for _ in range(3):
+        om.close_position("AAPL", "stop loss")
+    assert alerts.call_count == 1
+    errors[:] = [ValueError("insufficient shares")]
+    om.close_position("AAPL", "stop loss")
+    assert alerts.call_count == 2
+
+    errors.clear()
+    om.close_position("AAPL", "stop loss")
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=90.0)
+    om.sync_open_intents()
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    assert ledger_qty(state) == 100
+    errors[:] = [OrderError("market is closed", status_code=422)]
+    om.close_position("AAPL", "stop loss")
+    assert alerts.call_count == 3
+
+
+def test_close_during_a_limit_sell_submission_does_not_sell_twice(
+    sim, tmp_path, monkeypatch
+):
+    """/close_all arrives while the main thread is still retrying the order. The
+    first one marked it "uncertain", the second one sold next to it."""
+    om, rm, state, _ = _held(sim, tmp_path)
+    om.config.execution.order_type = "limit"
+    place, answers = om._place_with_retry, []
+
+    def slow_place(*args, **kwargs):
+        if not answers:
+            answers.append(None)
+            for _ in range(2):  # /close_all, from the Telegram thread
+                answers.append(om.close_position("AAPL", "/close_all")["status"])
+        return place(*args, **kwargs)
+
+    monkeypatch.setattr(om, "_place_with_retry", slow_place)
+    assert submit(om, SELL)["status"] == "success"
+    assert answers[1:] == ["pending", "pending"]
+    assert [(o["type"], o["qty"]) for o in _sells(sim)] == [("limit", 100.0)]
+
+
+def test_close_all_waits_while_a_cancelled_close_is_being_settled(
+    sim, tmp_path, monkeypatch
+):
+    """Between "that order is done" and the confirmed remainder there was a
+    moment without an open order, in which another thread sold the old size."""
+    om, state = _cancelled_close(sim, tmp_path)
+    real, first = om.broker.get_position, threading.Event()
+    others, asked, place = [], [], om.broker.place_market_order
+
+    def record(symbol, qty, *args, **kwargs):
+        asked.append(qty)
+        return place(symbol, qty, *args, **kwargs)
+
+    monkeypatch.setattr(om.broker, "place_market_order", record)
+
+    def lagging(symbol):
+        position = real(symbol)
+        if threading.current_thread().name == "main-loop" and not first.is_set():
+            first.set()
+            time.sleep(0.4)
+        if not others or others[0] != "current":
+            position.qty = 100.0
+        return position
+
+    monkeypatch.setattr(om.broker, "get_position", lagging)
+    loop = threading.Thread(target=om.sync_open_intents, name="main-loop")
+    loop.start()
+    assert first.wait(5)
+    telegram = threading.Thread(target=om.close_position, args=("AAPL", "/close_all"))
+    telegram.start()
+    time.sleep(0.2)
+    others.append("current")
+    loop.join(20)
+    telegram.join(20)
+    assert asked and set(asked) == {60.0}
+
+
+def test_close_after_a_cancelled_limit_sell_says_that_nothing_is_working(
+    sim, tmp_path, monkeypatch
+):
+    om, rm, state, _ = _held(sim, tmp_path)
+    om.config.execution.order_type = "limit"
+    submit(om, SELL)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=40, price=99.9)
+    _position_reads(om, monkeypatch, *[100.0] * 9)
+    result = om.close_position("AAPL", "/close_all")
+    assert result["status"] == "blocked"
+    assert [o["status"] for o in _sells(sim)] == ["canceled"]
+
+
+@pytest.mark.parametrize("offset", [0.01, 0.1])
+def test_limit_price_is_never_on_the_wrong_side_of_the_price(sim, tmp_path, offset):
+    om, _, _ = build(sim, tmp_path / "s.json", {"execution": {"order_type": "limit"}})
+    for price in (1.0008, 1.0045, 5.012, 0.05123, 20.032, 187.23, 0.5123):
+        assert om._calculate_limit_price(price, "BUY", offset) >= price
+        assert om._calculate_limit_price(price, "SELL", offset) <= price
 
 
 @pytest.mark.parametrize("missing", ["current_price", "unrealized_plpc", "cost_basis"])
