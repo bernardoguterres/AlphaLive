@@ -518,7 +518,9 @@ def test_unrecoverable_ambiguity_quarantines_then_abandons_after_grace(
     blocked = submit(om, BUY)
     assert blocked["status"] == "blocked"  # quarantined: no blind resubmit
     monkeypatch.setenv("ALPHALIVE_UNKNOWN_ORDER_GRACE_SECONDS", "0")
+    om.notifier = Mock()
     om.sync_open_intents()
+    om.notifier.send_alert.assert_called_once()
     assert state.list_all_intents()[0]["status"] == "abandoned"
     assert ledger_qty(state) == 0.0
 
