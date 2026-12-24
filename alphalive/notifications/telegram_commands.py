@@ -132,6 +132,7 @@ class TelegramCommandListener:
         # Confirmation state for /close_all (expires after 60 seconds)
         self._pending_close_all = False
         self._close_all_requested_at: float = 0.0
+        self._close_all_asked_at: float = 0.0
 
         # Rate limiting (prevent command spam/abuse)
         self.command_timestamps = defaultdict(list)
@@ -576,6 +577,16 @@ class TelegramCommandListener:
             if om.has_open_entry_order()
         ]
 
+    def _held_shares(self) -> dict:
+        """Shares per symbol: the broker's positions, and filled orders the
+        broker's list does not show yet."""
+        held = {pos.symbol: pos.qty for pos in self.broker.get_all_positions()}
+        for ticker, om in self.order_manager_map.items():
+            booked = om.state.get_open_positions() if om.state is not None else {}
+            if ticker in booked:
+                held.setdefault(ticker, booked[ticker]["qty"])
+        return held
+
     def _cancel_open_entries(self, results: list) -> bool:
         """Cancel BUY orders still open; False if one may still be working."""
         all_done = True
@@ -603,19 +614,20 @@ class TelegramCommandListener:
         already returns every position in the (single, shared) Alpaca
         account regardless of how many strategies are configured.
         """
-        positions = self.broker.get_all_positions()
+        held = self._held_shares()
         entries = self._open_entries()
 
-        if not positions and not entries:
+        if not held and not entries:
             self.notifier.send_message("No open positions to close.")
             return
 
         # Set pending flag and timestamp for expiry check
         self._pending_close_all = True
         self._close_all_requested_at = sent_at
+        self._close_all_asked_at = time.time()
 
         pos_list = "\n".join(
-            [f"  • {pos.symbol}: {_shares(pos.qty)} shares" for pos in positions]
+            [f"  • {symbol}: {_shares(qty)} shares" for symbol, qty in held.items()]
             + [f"  • {ticker}: buy order still open" for ticker in entries]
         )
         scope_note = (
@@ -656,7 +668,12 @@ class TelegramCommandListener:
             )
             return
 
-        if sent_at - self._close_all_requested_at > CONFIRM_WINDOW_S:
+        # The question can come well after a request that was delivered late. An
+        # answer to it has a minute from then; one sent before it, from the request.
+        start = self._close_all_asked_at
+        if sent_at < start:
+            start = self._close_all_requested_at
+        if sent_at - start > CONFIRM_WINDOW_S:
             self._pending_close_all = False
             self.notifier.send_message(
                 "Confirmation window expired (60 s). Use /close_all again."
@@ -671,61 +688,61 @@ class TelegramCommandListener:
         any_incomplete = not self._cancel_open_entries(results)
 
         # Close all positions
-        positions = self.broker.get_all_positions()
+        held = self._held_shares()
 
-        if not positions and not results:
+        if not held and not results:
             self.notifier.send_message("No open positions to close.")
             return
 
         logger.warning(
-            f"Closing ALL positions via Telegram command ({len(positions)} positions)"
+            f"Closing ALL positions via Telegram command ({len(held)} positions)"
         )
 
-        for pos in positions:
-            om = self.order_manager_map.get(pos.symbol)
+        for symbol in held:
+            om = self.order_manager_map.get(symbol)
             if om is None:
                 om = self.order_manager
                 logger.warning(
-                    f"/close_all: {pos.symbol} has no configured OrderManager - "
+                    f"/close_all: {symbol} has no configured OrderManager - "
                     f"using the default strategy's OrderManager as a fallback."
                 )
             try:
                 result = om.close_position(
-                    pos.symbol, reason="Manual close via Telegram /close_all"
+                    symbol, reason="Manual close via Telegram /close_all"
                 )
                 status = result.get("status")
 
                 if status == "success":
-                    results.append(f"✅ {pos.symbol}: Closed")
+                    results.append(f"✅ {symbol}: Closed")
                 elif status == "partial":
                     # Order accepted and partially filled, position still
                     # open - a checkmark here would be a false all-clear.
                     any_incomplete = True
                     filled = result.get("filled_qty")
                     results.append(
-                        f"🟡 {pos.symbol}: Partially filled"
+                        f"🟡 {symbol}: Partially filled"
                         + (f" ({filled} shares so far)" if filled else "")
                     )
                 elif status == "pending":
                     any_incomplete = True
-                    results.append(f"⏳ {pos.symbol}: Order submitted, not yet filled")
+                    results.append(f"⏳ {symbol}: Order submitted, not yet filled")
                 elif status == "blocked":
                     # Quarantined submission intent - genuinely unknown
                     # outcome, never reported as closed.
                     any_incomplete = True
                     results.append(
-                        f"❓ {pos.symbol}: Uncertain - {result.get('reason', 'quarantined')}"
+                        f"❓ {symbol}: Uncertain - {result.get('reason', 'quarantined')}"
                     )
                 else:
                     any_incomplete = True
                     results.append(
-                        f"❌ {pos.symbol}: {result.get('reason', 'Unknown error')}"
+                        f"❌ {symbol}: {result.get('reason', 'Unknown error')}"
                     )
 
             except Exception as e:
                 any_incomplete = True
-                logger.error(f"Error closing {pos.symbol}: {e}", exc_info=True)
-                results.append(f"❌ {pos.symbol}: {e}")
+                logger.error(f"Error closing {symbol}: {e}", exc_info=True)
+                results.append(f"❌ {symbol}: {e}")
 
         results_str = "\n".join(results)
 

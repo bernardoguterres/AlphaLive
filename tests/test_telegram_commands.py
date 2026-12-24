@@ -4,6 +4,8 @@ Test Telegram Command Listener
 Tests for alphalive/notifications/telegram_commands.py - inbound Telegram commands.
 """
 
+import time
+
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 from datetime import datetime
@@ -21,6 +23,7 @@ def mock_components():
     # Mock order manager
     order_manager = Mock()
     order_manager.has_open_entry_order.return_value = False
+    order_manager.state = None
     order_manager.order_history = [
         {
             "timestamp": datetime(2024, 3, 11, 9, 35, tzinfo=ET),
@@ -287,6 +290,29 @@ def test_close_all_confirmation_flow(mock_components):
     message = call_args[0][0]
     assert "Positions Closed" in message
     assert "AAPL" in message
+
+
+def test_close_all_that_arrives_late_can_still_be_confirmed(mock_components):
+    """The minute to confirm ran from when /close_all was sent. A bot that read
+    it 70 seconds late asked for a confirmation it then refused."""
+    listener = TelegramCommandListener(
+        bot_token="test_token",
+        chat_id="123456",
+        order_manager=mock_components["order_manager"],
+        risk_manager=mock_components["risk_manager"],
+        broker=mock_components["broker"],
+        notifier=mock_components["notifier"],
+        config=mock_components["config"],
+    )
+    now = time.time()
+    listener._handle_command("/close_all", sent_at=now - 70)
+    listener._handle_command("/confirm_close", sent_at=now + 5)
+    mock_components["order_manager"].close_position.assert_called_once()
+
+    listener._handle_command("/close_all", sent_at=now)
+    listener._handle_command("/confirm_close", sent_at=now + 65)
+    mock_components["order_manager"].close_position.assert_called_once()
+    assert "expired" in mock_components["notifier"].send_message.call_args[0][0]
 
 
 def test_config_command(mock_components):

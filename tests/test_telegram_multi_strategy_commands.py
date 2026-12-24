@@ -68,6 +68,7 @@ def _config(ticker, strategy_name="ma_crossover"):
 def _order_manager(ticker, daily_pnl=0.0):
     om = Mock()
     om.has_open_entry_order.return_value = False
+    om.state = None
     om.order_history = []
     om.close_position = Mock(
         return_value={"status": "success", "order_id": f"o_{ticker}"}
