@@ -38,6 +38,8 @@ SHADOW_STRATEGIES = frozenset(
 )
 _MA_CROSSOVER_DEFAULT_COOLDOWN = 5
 SMA_200_BEAR_FILTER_MIN_BARS = 221
+# Bars left for a strategy to replay once its indicators are ready.
+_REPLAY_BARS = 150
 
 
 def ma_crossover_history_bars(params: dict) -> int:
@@ -50,6 +52,39 @@ def ma_crossover_replay_bars(params: dict) -> int:
     return ma_crossover_history_bars(params) + params.get(
         "cooldown_days", _MA_CROSSOVER_DEFAULT_COOLDOWN
     )
+
+
+def strategy_history_bars(params: dict) -> int:
+    """History for the strategies other than the MA crossover.
+
+    The longest rolling window has to fill, and then leave bars over: several
+    strategies work out their current position by replaying the window. RSI is
+    smoothed over all earlier bars; after 14 periods the part that is missing
+    weighs less than one millionth.
+    """
+
+    def largest(*keys):
+        return max((params.get(key) or 0 for key in keys), default=0)
+
+    window = largest(
+        "lookback",
+        "period",
+        "bb_period",
+        "volume_ma_period",
+        "vwap_period",
+        "vwap_std_period",
+        "fast_sma",
+        "slow_sma",
+    )
+    window = max(window, largest("trend_sma") + largest("trend_lookback"))
+    return max(window + _REPLAY_BARS, 14 * largest("rsi_period", "period") + 1)
+
+
+def bear_market_filter_bars(strategy_name: str, params: dict) -> int:
+    """Bars _is_bear_market needs before it can block an entry."""
+    if strategy_name == "greenblatt_weekly":
+        return params.get("slow_sma", 50) + 21
+    return SMA_200_BEAR_FILTER_MIN_BARS
 
 
 def bear_market_filter_enabled(execution, params) -> bool:
