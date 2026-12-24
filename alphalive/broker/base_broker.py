@@ -69,7 +69,13 @@ class BrokerError(Exception):
     - audit bug 2.3: OrderError previously carried no status_code at all,
     so _place_with_retry()'s `except AlpacaAPIError` never matched it and
     the 409 recovery path was unreachable dead code.
+
+    earlier_attempt_unknown is True when this error followed an attempt that
+    got no usable answer (timeout, 5xx). That attempt may have reached the
+    broker, so this error does not prove the whole operation failed.
     """
+
+    earlier_attempt_unknown = False
 
     def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)

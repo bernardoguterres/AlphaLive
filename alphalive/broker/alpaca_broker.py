@@ -672,7 +672,7 @@ class AlpacaBroker(BaseBroker):
             # OrderManager._place_with_retry() can still route on it - that
             # routing (esp. 409 duplicate-order recovery) is otherwise dead
             # code once the real APIError is hidden behind error_cls.
-            raise error_cls(f"{error_context}: {e}", status_code=e.status_code) from e
+            raise self._wrap(error_cls, error_context, e) from e
 
         except BrokerMutationBlocked:
             raise  # refused locally; never reached the broker
@@ -681,10 +681,17 @@ class AlpacaBroker(BaseBroker):
             # held by another order). Keep the status: without it a refusal
             # looks like a lost response.
             logger.error(f"{error_context}: {e}")
-            raise error_cls(f"{error_context}: {e}", status_code=e.status_code) from e
+            raise self._wrap(error_cls, error_context, e) from e
         except Exception as e:
             logger.error(f"{error_context}: {e}", exc_info=True)
             raise error_cls(f"{error_context}: {e}") from e
+
+    @staticmethod
+    def _wrap(error_cls, error_context: str, e: Exception) -> BrokerError:
+        """Wrap a refusal, keeping what callers need to judge its outcome."""
+        wrapped = error_cls(f"{error_context}: {e}", status_code=e.status_code)
+        wrapped.earlier_attempt_unknown = getattr(e, "earlier_attempt_unknown", False)
+        return wrapped
 
     @staticmethod
     def _classify_retry_error(e: Exception) -> RetryOutcome:
@@ -767,10 +774,24 @@ class AlpacaBroker(BaseBroker):
             AuthenticationError: If authentication fails (401/403)
             BrokerError: If other error occurs after all retries
         """
+        unknown_attempt = False
+
+        def classify(e: Exception) -> RetryOutcome:
+            nonlocal unknown_attempt
+            if isinstance(e, APIError) and (e.status_code or 500) < 500:
+                e.earlier_attempt_unknown = unknown_attempt
+            else:
+                unknown_attempt = True
+            try:
+                return self._classify_retry_error(e)
+            except AuthenticationError as auth_error:
+                auth_error.earlier_attempt_unknown = unknown_attempt
+                raise
+
         try:
             return retry_with_backoff(
                 lambda: func(*args, **kwargs),
-                classify=self._classify_retry_error,
+                classify=classify,
                 max_retries=self.MAX_RETRIES,
                 base_delay=self.INITIAL_RETRY_DELAY,
             )

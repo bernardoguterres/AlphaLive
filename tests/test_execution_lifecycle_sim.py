@@ -329,6 +329,108 @@ def test_refused_buy_is_rejected_without_retries(sim, tmp_path):
     assert "insufficient buying power" in alert
 
 
+@pytest.mark.parametrize("status,message", [(422, "invalid qty"), (403, "held")])
+def test_first_attempt_refusal_needs_no_lookup(
+    sim, tmp_path, no_backoff, status, message
+):
+    """Nothing was lost, so the refusal is certain. A failing lookup must not
+    turn it into a 15-minute quarantine of the stop-loss close."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    lookup = "/v2/orders:by_client_order_id"
+    ctl(sim, "fault", path=lookup, method="GET", mode="error500", count=99)
+    refuse_orders(sim, message, status=status, count=1 if status == 422 else 3)
+    assert om.close_position("AAPL", "stop loss")["status"] == "error"
+    sim.state.faults.clear()
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+
+
+def test_refusal_after_a_lost_response_is_not_final_on_one_404(
+    sim, tmp_path, no_backoff
+):
+    """The broker may not show a just-accepted order at once."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    real_lookup, misses = om.broker.get_order_by_client_id, []
+
+    def lagging_lookup(client_order_id):
+        misses.append(client_order_id)
+        return None if len(misses) == 1 else real_lookup(client_order_id)
+
+    om.broker.get_order_by_client_id = lagging_lookup
+    drop_next_order_response(sim)
+    refuse_orders(sim, "invalid qty", status=422)
+    assert submit(om, BUY)["status"] == "success"
+    assert len(misses) == 2
+    assert submit(om, BUY)["status"] == "blocked"
+    assert len(sim.client_ids()) == 1
+
+
+def test_recovered_close_that_already_died_is_an_error(sim, tmp_path, no_backoff):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    om.notifier = Mock()
+    real_order = om.broker.place_market_order
+
+    def rejected_at_once(**kwargs):
+        order = real_order(**kwargs)
+        ctl(sim, "status", client_order_id=last_coid(sim), status="rejected")
+        return om.broker.get_order_by_client_id(last_coid(sim)) or order
+
+    om.broker.place_market_order = rejected_at_once
+    r = om.close_position("AAPL", "stop loss")
+    assert (r["status"], r["fill_status"]) == ("error", "rejected")
+    om.notifier.send_error_alert.assert_called_once()
+    om.broker.place_market_order = real_order
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+
+
+@pytest.mark.parametrize("second", ["close", "signal"])
+def test_two_threads_closing_one_position_sell_once(sim, tmp_path, second):
+    """/close_all runs on the Telegram thread and can meet an exit check or a
+    strategy SELL. Two sells for one position could open a short."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    ctl(sim, "fault", path="/v2/positions", method="GET", mode="delay", count=2, seconds=0.2)
+    actions = [
+        lambda: om.close_position("AAPL", "stop loss"),
+        (lambda: om.close_position("AAPL", "manual"))
+        if second == "close"
+        else (lambda: submit(om, SELL)),
+    ]
+    with ThreadPoolExecutor(2) as pool:
+        [f.result(timeout=20) for f in [pool.submit(a) for a in actions]]
+    sells = [o for o in sim.state.orders.values() if o["side"] == "sell"]
+    assert len(sells) == 1
+
+
+def test_buy_is_not_sent_when_its_intent_cannot_be_saved(sim, tmp_path, monkeypatch):
+    """Without the record on disk a crash would forget the live order and the
+    next start could buy again."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.notifier = Mock()
+    monkeypatch.setattr(state, "save", lambda: False)  # disk full
+    r = submit(om, BUY)
+    assert r["status"] == "error" and r["retryable_before_submission"] is True
+    assert sim.client_ids() == [] and state.list_open_intents() == []
+    om.notifier.send_error_alert.assert_called_once()
+    monkeypatch.undo()
+
+
+def test_exit_is_sent_even_when_its_intent_cannot_be_saved(sim, tmp_path):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    state.save = lambda: False
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+
+
 def test_duplicate_refusal_with_failed_lookup_is_quarantined(
     sim, tmp_path, monkeypatch
 ):

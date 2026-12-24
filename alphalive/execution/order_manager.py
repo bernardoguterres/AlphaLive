@@ -12,7 +12,7 @@ Handles order placement, tracking, and position management with:
 import os
 import logging
 from math import isfinite
-from threading import Lock
+from threading import Lock, RLock
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, Any, List, Tuple
 from datetime import datetime
@@ -170,6 +170,10 @@ class OrderManager:
             if isinstance(risk_manager, RiskManager)
             else Lock()
         )
+        # Held from the open-order check until the new intent exists. The
+        # Telegram thread (/close_all) and the trading loop could otherwise
+        # both see no open order and both sell the position.
+        self._decision_lock = RLock()
         self.order_history: List[Dict[str, Any]] = []  # All orders placed today
         self.pending_orders: Dict[str, str] = {}  # {ticker: order_id}
         # O(1) duplicate-check index: (ticker, side) → most recent order record
@@ -216,6 +220,35 @@ class OrderManager:
                 "filled_price": float,
                 "slippage_pct": float (if success)
             }
+        """
+        with self._decision_lock:
+            prepared = self._prepare_signal_order(
+                ticker,
+                signal,
+                current_price,
+                account_equity,
+                current_positions_count,
+                total_portfolio_positions,
+                current_bar,
+            )
+        if isinstance(prepared, dict):
+            return prepared
+        return self._send_signal_order(ticker, signal, current_price, *prepared)
+
+    def _prepare_signal_order(
+        self,
+        ticker: str,
+        signal: Dict[str, Any],
+        current_price: float,
+        account_equity: float,
+        current_positions_count: int,
+        total_portfolio_positions: int,
+        current_bar,
+    ):
+        """Every check before an order goes out, ending with a durable intent.
+
+        Returns the result dict when no order should be sent, otherwise
+        (action, qty, decision bar, intent, client_order_id).
         """
         signal_action = signal.get("signal", "HOLD")
 
@@ -395,9 +428,28 @@ class OrderManager:
                 signal_reason=signal.get("reason"),
             )
             client_order_id = intent["client_order_id"]
-            self.state.update_submission_intent(
-                intent["intent_id"], status=INTENT_SUBMITTING
-            )
+            if (
+                self.state.update_submission_intent(
+                    intent["intent_id"], status=INTENT_SUBMITTING
+                )
+                is False
+            ):
+                unsaved = f"Order state for {ticker} could not be saved to disk"
+                if signal_action == "BUY":
+                    # A crash now would forget the order and the next start
+                    # could buy again. Exits still go out.
+                    self.state.update_submission_intent(
+                        intent["intent_id"], status=INTENT_REJECTED, last_error=unsaved
+                    )
+                    logger.error(f"BUY not sent: {unsaved}")
+                    if self.notifier:
+                        self.notifier.send_error_alert(f"❌ BUY not sent. {unsaved}")
+                    return {
+                        "status": "error",
+                        "reason": unsaved,
+                        "retryable_before_submission": True,
+                    }
+                logger.error(f"{unsaved}; sending the exit anyway")
         else:
             # No durable state wired (tests, replay mode) - best-effort
             # timestamp-based key only; no restart recovery possible.
@@ -408,6 +460,20 @@ class OrderManager:
         # Counts toward max_trades_per_day and starts the cooldown - for
         # every order actually attempted, BUY or SELL.
         self.risk.record_order_submitted(ticker, bar_ts)
+        return signal_action, qty, bar_ts, intent, client_order_id
+
+    def _send_signal_order(
+        self,
+        ticker: str,
+        signal: Dict[str, Any],
+        current_price: float,
+        signal_action: str,
+        qty: float,
+        bar_ts,
+        intent: Optional[Dict[str, Any]],
+        client_order_id: str,
+    ) -> Dict[str, Any]:
+        """Send the order recorded by _prepare_signal_order and book the answer."""
         logger.info(f"Using client_order_id: {client_order_id}")
 
         # 7. ORDER TYPE SELECTION & PLACEMENT WITH RETRY
@@ -1193,7 +1259,7 @@ class OrderManager:
         - Non-API exceptions     → retry with 2s/4s/8s backoff (network, timeout)
 
         A 403/409/422 only refuses the attempt it answers. An earlier attempt
-        whose response was lost may already have created the order, so every
+        whose response was lost may already have created the order, so such a
         refusal is first checked against the broker by client_order_id (see
         _submit_or_recover).
 
@@ -1219,7 +1285,7 @@ class OrderManager:
         # other three retry call sites) because the 429 and generic-backoff
         # delays are computed from the attempt number itself, not just a
         # running "delay *= multiplier" state.
-        attempt_state = {"n": 0}
+        attempt_state = {"n": 0, "unknown": False}
 
         def _classify(e: Exception) -> RetryOutcome:
             attempt_state["n"] += 1
@@ -1361,7 +1427,9 @@ class OrderManager:
             )
 
         return retry_with_backoff(
-            lambda: self._submit_or_recover(order_func, ticker, client_order_id),
+            lambda: self._submit_or_recover(
+                order_func, ticker, client_order_id, attempt_state
+            ),
             classify=_classify,
             max_retries=max_retries,
             base_delay=2.0,
@@ -1369,7 +1437,11 @@ class OrderManager:
         )
 
     def _submit_or_recover(
-        self, order_func, ticker: str, client_order_id: Optional[str]
+        self,
+        order_func,
+        ticker: str,
+        client_order_id: Optional[str],
+        attempt_state: Dict[str, Any],
     ):
         """Submit once; if the broker refuses, return the order an earlier
         attempt already created under this client_order_id, if there is one.
@@ -1377,14 +1449,28 @@ class OrderManager:
         Alpaca refuses a reused client_order_id with 409 or 422, and a retry
         can also be refused for its own reasons (market just closed, buying
         power now reserved by the first attempt). None of these say the first
-        attempt failed. Raises the original refusal only when the broker
-        confirms it has no such order.
+        attempt failed. A refusal is final only if every earlier attempt was
+        answered too; then no lookup is needed. Otherwise it stays unknown
+        until the broker shows the order.
         """
         try:
             return order_func()
-        except (AlpacaAPIError, OrderError) as e:
-            if client_order_id is None or e.status_code not in (403, 409, 422):
+        except BrokerMutationBlocked:
+            raise
+        except Exception as e:
+            status = getattr(e, "status_code", None)
+            if status not in (403, 409, 422):
+                if status is None or status >= 500:
+                    attempt_state["unknown"] = True
                 raise
+            id_taken = status == 409 or "client_order_id" in str(e).lower()
+            if client_order_id is None or not (
+                id_taken
+                or attempt_state["unknown"]
+                or getattr(e, "earlier_attempt_unknown", False)
+            ):
+                raise
+            attempt_state["unknown"] = True
             try:
                 existing = self.broker.get_order_by_client_id(client_order_id)
             except Exception as lookup_error:
@@ -1395,15 +1481,22 @@ class OrderManager:
                 ) from e
             if existing is not None:
                 logger.info(
-                    f"Idempotency: {ticker} order {client_order_id} was already "
-                    f"placed by an earlier attempt - recovering it (retry "
-                    f"refused with HTTP {e.status_code})."
+                    f"{ticker}: retry refused ({e}) but order {existing.id} exists "
+                    f"for client_order_id {client_order_id} - using it"
                 )
                 return existing
-            if e.status_code == 422 and "client_order_id" in str(e).lower():
+            if status == 409:
+                raise
+            if id_taken:
                 # The broker says the ID is taken but cannot show the order.
                 raise OrderError(str(e), status_code=409) from e
-            raise
+            # A new order can take a moment to become visible. Retrying under
+            # the same ID either finds it, is refused as a duplicate or places
+            # the one order.
+            raise OrderError(
+                f"Order refused ({e}) after an unanswered attempt; "
+                f"{client_order_id} not found yet"
+            ) from e
 
     def _check_recent_order(self, ticker: str, side: str) -> Optional[Dict[str, Any]]:
         """
@@ -1827,6 +1920,18 @@ class OrderManager:
             logger.info(f"[DRY RUN] Would close position: {ticker} | Reason: {reason}")
             return {"status": "success", "reason": "Dry run", "fill_status": "filled"}
 
+        with self._decision_lock:
+            prepared = self._prepare_close(ticker, reason)
+        if isinstance(prepared, dict):
+            return prepared
+        return self._send_close(ticker, reason, *prepared)
+
+    def _prepare_close(self, ticker: str, reason: str):
+        """Settle earlier orders, confirm the position and record the intent.
+
+        Returns the result dict when no order should be sent, otherwise
+        (qty, intent, client_order_id).
+        """
         intent = None
         preconfirmed_qty: Optional[Decimal] = None
 
@@ -1950,7 +2055,17 @@ class OrderManager:
                 )
 
         self.risk.record_order_submitted(ticker)
+        return qty, intent, client_order_id
 
+    def _send_close(
+        self,
+        ticker: str,
+        reason: str,
+        qty: float,
+        intent: Optional[Dict[str, Any]],
+        client_order_id: str,
+    ) -> Dict[str, Any]:
+        """Send the close recorded by _prepare_close and book the answer."""
         try:
             result = self._place_with_retry(
                 lambda: self.broker.place_market_order(
@@ -2030,9 +2145,8 @@ class OrderManager:
             status = "error" if fill_status == INTENT_REJECTED else "blocked"
             return {"status": status, "reason": str(e), "fill_status": fill_status}
 
-    @staticmethod
     def _close_submit_result(
-        ticker, reason, order_id, mapped, filled_qty, filled_price
+        self, ticker, reason, order_id, mapped, filled_qty, filled_price
     ):
         if mapped == INTENT_FILLED:
             status = "success"
@@ -2045,6 +2159,15 @@ class OrderManager:
             reason = f"Close outcome for {ticker} still needs reconciliation"
         elif mapped == INTENT_PARTIALLY_FILLED:
             status = "partial"
+        elif mapped in (INTENT_REJECTED, INTENT_CANCELLED, INTENT_EXPIRED):
+            status = "error"
+            reason = (
+                f"Close order for {ticker} is {mapped} "
+                f"({filled_qty or 0:g} shares filled); position still open"
+            )
+            logger.error(reason)
+            if self.notifier:
+                self.notifier.send_error_alert(f"❌ {reason}")
         else:
             status = "pending"
         return {

@@ -1196,16 +1196,17 @@ class BotState:
         return dict(intent)
 
     @_synchronized
-    def update_submission_intent(self, intent_id: str, **fields) -> None:
-        """Merge-update an existing intent's fields and persist."""
+    def update_submission_intent(self, intent_id: str, **fields) -> bool:
+        """Merge-update an existing intent's fields and persist. Returns
+        False if the change did not reach the disk."""
         intents = self.state.setdefault("submission_intents", {})
         intent = intents.get(intent_id)
         if intent is None:
             logger.error(f"update_submission_intent: unknown intent_id {intent_id}")
-            return
+            return False
         intent.update(fields)
         intent["updated_at"] = datetime.now(ET).isoformat()
-        self.save()
+        return self.save()
 
     @_synchronized
     def release_quarantine_intent(self, intent_id: str, operator: str, note: str) -> bool:
