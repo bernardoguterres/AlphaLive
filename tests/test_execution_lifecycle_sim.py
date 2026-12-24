@@ -2710,6 +2710,22 @@ def test_stop_loss_uses_the_recorded_entry_when_the_broker_sends_none(
     assert len(_sells(sim)) == 1
 
 
+@pytest.mark.parametrize("qty, price", [(400.0, 25.0), (10.0, 1000.0)])
+def test_recorded_entry_is_not_used_for_a_split_position(
+    sim, tmp_path, monkeypatch, qty, price
+):
+    """The record still held the entry from before the split, so a healthy
+    position was sold as "Stop loss hit (entry $100.00, now $25.00)"."""
+    om, rm, state, market_data = _held(sim, tmp_path)
+    sim.state.positions["AAPL"] = {"qty": qty, "avg": 10_000 / qty}
+    ctl(sim, "price", symbol="AAPL", price=price)
+    market_data.get_current_price.return_value = price
+    _without_prices(om, monkeypatch, "avg_entry_price")
+    notifier = _exit_check(om, rm, state, market_data)
+    assert _sells(sim) == []
+    assert "no entry price" in str(notifier.send_error_alert.call_args)
+
+
 @pytest.mark.parametrize("current", [80.0, None])
 def test_startup_with_an_unknown_position_without_an_entry_price(
     sim, tmp_path, monkeypatch, current

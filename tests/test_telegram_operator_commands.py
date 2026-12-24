@@ -251,11 +251,29 @@ def test_status_shows_the_daily_loss_limit_before_a_buy_runs_into_it(bot):
 def test_status_does_not_repeat_yesterdays_halt(bot, monkeypatch):
     b = bot({"risk": {"max_daily_loss_pct": 3.0}})
     b.rm.daily_pnl = -4000.0
-    submit(b.om, BUY)
+    b.rm.global_risk.check_global_daily_loss(100_000.0, 3.0)
+    assert b.rm.global_risk.global_daily_stats["strategies_halted"]
     assert "loss" in _paused_line(b)
     b.rm.daily_pnl = 0.0  # as the daily reset does
     b.rm.global_risk.global_daily_stats["date"] -= timedelta(days=1)
     assert "No" in _paused_line(b)
+
+
+def test_status_shows_a_loss_limit_of_one_strategy(bot):
+    """Another strategy's gain hid it, and the next BUY was refused."""
+    b = bot({"risk": {"max_daily_loss_pct": 3.0}})
+    b.rm.daily_pnl = -4000.0
+    other = SimpleNamespace(
+        daily_pnl=3000.0,
+        risk_config=b.rm.risk_config,
+        trading_paused_by_circuit_breaker=False,
+        degraded_mode=False,
+        _maybe_reset_api_hour=lambda: None,
+    )
+    b.rm.global_risk.strategy_managers["MSFT"] = other
+    assert submit(b.om, BUY)["status"] == "blocked"
+    line = _paused_line(b)
+    assert "AAPL: daily loss limit" in line and "MSFT" not in line
 
 
 def test_status_does_not_repeat_last_hours_api_limit(bot):

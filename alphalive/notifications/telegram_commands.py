@@ -550,13 +550,16 @@ class TelegramCommandListener:
                 )
             elif equity:
                 base = stats.get("start_equity") or equity
-                loss_pct = -sum(rm.daily_pnl for rm in managers.values()) / base * 100
-                halts.extend(
-                    f"{ticker}: daily loss limit reached "
-                    f"({loss_pct:.2f}% of {rm.risk_config.max_daily_loss_pct}%)"
-                    for ticker, rm in managers.items()
-                    if loss_pct > 0 and loss_pct >= rm.risk_config.max_daily_loss_pct
-                )
+                total = -sum(rm.daily_pnl for rm in managers.values()) / base * 100
+                for ticker, rm in managers.items():
+                    # A BUY is checked against both: all strategies and its own.
+                    loss_pct = max(total, -rm.daily_pnl / equity * 100)
+                    limit = rm.risk_config.max_daily_loss_pct
+                    if 0 < loss_pct >= limit:
+                        halts.append(
+                            f"{ticker}: daily loss limit reached "
+                            f"({loss_pct:.2f}% of {limit}%)"
+                        )
             for ticker, rm in managers.items():
                 if getattr(rm, "trading_paused_by_circuit_breaker", False):
                     halts.append(f"{ticker}: consecutive-loss circuit breaker")

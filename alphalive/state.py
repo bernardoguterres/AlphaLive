@@ -835,7 +835,7 @@ class BotState:
 
         intent["filled_qty_applied"] = float(new_qty)
         intent["filled_value_applied"] = float(total_value)
-        intent["updated_at"] = now_iso
+        intent["updated_at"] = intent["filled_at"] = now_iso
         result = {
             "ticker": ticker,
             "side": side,

@@ -785,3 +785,39 @@ def test_interval_without_a_trade_is_waited_for_only_briefly(
         clock.now += timedelta(seconds=30)
     assert [f"{t:%H:%M}" for t in provider.seen] == ["10:30"]
     assert rig.market_data.client.get_stock_bars.call_count == 5
+
+
+@pytest.mark.parametrize("slow_minute", [36, 41, 48, 53, 56])
+def test_slow_pass_does_not_swallow_the_decision_of_the_day(
+    sample_strategy_dict, tmp_path, monkeypatch, slow_minute
+):
+    """While it waited for a bar that never came, one slow pass (retries during
+    a broker outage) jumped over the end of the window: no decision, no message."""
+    rig = Rig(sample_strategy_dict, tmp_path)
+    clock = Clock(monkeypatch, datetime(2025, 1, 10, 9, 35, tzinfo=ET))
+    provider = _Provider(rig, monkeypatch, clock, None, pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real()[lambda df: df.index.strftime("%m-%d") != "01-09"]
+    while clock.now.hour < 11:
+        rig.tick(clock.now)
+        slow = clock.now.hour == 9 and clock.now.minute == slow_minute
+        clock.now += timedelta(seconds=290 if slow else 30)
+    assert [f"{t:%m-%d}" for t in provider.seen] == ["01-08"]
+
+
+def test_planned_repeat_that_never_ran_is_reported(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(sample_strategy_dict, tmp_path)
+    clock = Clock(monkeypatch, datetime(2025, 1, 10, 9, 35, tzinfo=ET))
+    provider = _Provider(rig, monkeypatch, clock, None, pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real()[lambda df: df.index.strftime("%m-%d") != "01-09"]
+    rig.tick(clock.now)
+    rig.notifier.send_error_alert.assert_not_called()
+    for minute in (5, 6):
+        clock.now = clock.now.replace(hour=10, minute=minute)
+        rig.tick(clock.now)
+    assert provider.seen == []
+    (alert,) = rig.notifier.send_error_alert.call_args_list
+    assert rig.ticker in alert[0][0] and "no signal check" in alert[0][0]

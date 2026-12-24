@@ -24,12 +24,12 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sys
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -101,9 +101,18 @@ def _from_another_site(headers) -> bool:
     """True if a page of another website started this request. The browser adds
     the saved password to it by itself, so the password is no protection."""
     origin = headers.get("origin")
-    return origin is not None and (
-        urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
-    )
+    # Sec-Fetch-Site: set by the browser on https and localhost, not by a page.
+    if origin is None or headers.get("sec-fetch-site") == "same-origin":
+        return False
+
+    # A proxy may change Host. Another website cannot add X-Forwarded-Host
+    # without asking this server first (CORS), which never agrees.
+    def plain(host):
+        return re.sub(r":(80|443)$", "", host.strip().lower())
+
+    hosts = (headers.get("host", ""), headers.get("x-forwarded-host", ""))
+    netloc = plain(origin.partition("://")[2])
+    return not netloc or netloc not in map(plain, hosts)
 
 
 @app.middleware("http")
@@ -630,14 +639,20 @@ def _build_payload() -> Dict[str, Any]:
 
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
-    if not _basic_auth_ok(websocket.headers) or _from_another_site(websocket.headers):
+    foreign = _from_another_site(websocket.headers)
+    if foreign or not _basic_auth_ok(websocket.headers):
         # Reject before accept() - the connection is never upgraded, so no
         # data is ever streamed to an unauthenticated client. Code 1008
         # (Policy Violation) is the standard WebSocket close code for this.
         await websocket.close(code=1008)
-        logger.warning(
-            f"WebSocket connection rejected: {websocket.client}"
+        why = (
+            f"page {websocket.headers.get('origin')!r} is not this host "
+            f"{websocket.headers.get('host')!r} (a proxy must pass on Host or "
+            f"X-Forwarded-Host)"
+            if foreign
+            else "auth failed"
         )
+        logger.warning(f"WebSocket connection rejected ({why}): {websocket.client}")
         return
 
     await websocket.accept()

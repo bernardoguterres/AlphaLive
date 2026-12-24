@@ -193,7 +193,8 @@ def _daily_figures(bot_state, start_equity: float, end_equity: float) -> dict:
     filled = [
         i
         for i in bot_state.list_all_intents()
-        if i["created_at"].startswith(today) and i.get("filled_qty_applied")
+        if i.get("filled_at", i["created_at"]).startswith(today)
+        and i.get("filled_qty_applied")
     ]
     closed = [
         {"round_trip_closed": True, "round_trip_pnl": i["round_trip_pnl"]}
@@ -861,8 +862,10 @@ def _next_check_attempt(
     if failures >= len(delays):
         return None
     due = now_et + timedelta(seconds=delays[failures])
-    if periodic and due.hour != 9:
-        return None  # past the 09:35-09:59 window
+    # The window is 09:35-09:59. An attempt that waits for a bar can still decide
+    # without it, so leave time for one slow pass before 10:00.
+    if periodic and (due.hour != 9 or (late_bar and due.minute > 54)):
+        return None
     return due
 
 
@@ -1004,6 +1007,13 @@ def _check_signal_for_strategy(
     retry_due = retry is not None and retry.due is not None and now_et >= retry.due
     if strat_cfg.timeframe in ("1Day", "1Week"):
         if not (now_et.hour == 9 and now_et.minute >= 35):
+            if retry is not None and retry.due is not None:
+                last_signal_check_map.pop(retry_key)
+                logger.error(f"{strat_cfg.ticker}: planned check missed its window")
+                notifier.send_error_alert(
+                    f"⚠️ {strat_cfg.ticker}: no signal check succeeded before 10:00, "
+                    f"so there is no buy or sell decision today. Stops keep running."
+                )
             return
         if strat_cfg.ticker in morning_checks_done and not retry_due:
             return
@@ -1514,7 +1524,9 @@ def _check_position_exits(
     entry_price = pos.avg_entry_price
     if entry_price is None:
         recorded = bot_state.get_open_positions().get(ticker) or {}
-        entry_price = recorded.get("entry_price")
+        # After a split the recorded entry still has the old price scale.
+        if abs(recorded.get("qty", 0.0) - pos.qty) < 1e-6:
+            entry_price = recorded.get("entry_price")
     if entry_price is None:
         raise ValueError("no entry price, so its stops could not be checked")
     known_high = bot_state.get_position_high(ticker) or entry_price
@@ -1680,8 +1692,8 @@ def _sync_position_ledger(broker, bot_state, notifier) -> None:
             if entry_price is None:
                 entry_price = pos.current_price
                 note = (
-                    " Alpaca sent no entry price. Stops are measured from the "
-                    "current price."
+                    " Alpaca sent no entry price. Until it does, stops are "
+                    "measured from the current price."
                 )
             if entry_price is None:
                 logger.error(f"Startup sync: no price for {symbol}, not adopted")

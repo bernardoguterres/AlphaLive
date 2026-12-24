@@ -245,6 +245,25 @@ def test_daily_summary_counts_stops_and_survives_a_restart(tmp_path, monkeypatch
     assert (report["trades"], report["win_rate"], report["pnl"]) == (1, 0.0, -10.0)
 
 
+def test_close_ordered_overnight_counts_on_the_day_it_is_filled(tmp_path, monkeypatch):
+    """/close_all after the close: the order belongs to the next session, and was
+    in neither day's summary."""
+    from alphalive.state import BotState
+
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr("alphalive.state.datetime", clock)
+    monkeypatch.setattr(main_module, "datetime", clock)
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    clock.now.side_effect = lambda tz=None: datetime(2024, 6, 24, 18, 30, tzinfo=ET)
+    intent = state.create_submission_intent("AAPL", "CLOSE", 10, "market", "s")
+    assert main_module._daily_figures(state, 1000.0, 1000.0)["trades"] == 0
+    clock.now.side_effect = lambda tz=None: datetime(2024, 6, 25, 9, 30, tzinfo=ET)
+    state.apply_intent_fill_progress(intent["intent_id"], 10, 110.0)
+    figures = main_module._daily_figures(state, 1000.0, 1100.0)
+    assert (figures["trades"], figures["win_rate"]) == (1, 100.0)
+
+
 # ---------------------------------------------------------------------------
 # _build_startup_message()
 # ---------------------------------------------------------------------------

@@ -145,3 +145,22 @@ def test_other_websites_cannot_read_the_account_feed(client_no_password, origin)
             ) as ws:
                 ws.receive_json()
     assert refused.value.code == 1008
+
+
+@pytest.mark.parametrize(
+    "headers, status",
+    [
+        ({"Origin": "https://testserver:443", "Host": "testserver"}, 200),
+        ({"Origin": "https://dash.example", "X-Forwarded-Host": "dash.example"}, 200),
+        ({"Origin": "https://dash.example", "Sec-Fetch-Site": "same-origin"}, 200),
+        ({"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}, 403),
+        ({"Origin": "https://evil.dash.example", "Sec-Fetch-Site": "same-site"}, 403),
+        ({"Origin": "http://testserver:99999"}, 403),
+        ({"Origin": "http://[broken"}, 403),
+    ],
+)
+def test_page_behind_a_proxy_that_changes_the_host(
+    client_no_password, paused, headers, status
+):
+    answer = client_no_password.post("/api/control/resume", headers=headers)
+    assert answer.status_code == status

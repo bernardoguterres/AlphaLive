@@ -339,11 +339,17 @@ def test_main_eod_summary_window_at_355pm(main_mocks):
     main_mocks["broker"].is_market_open.return_value = True
     main_mocks["sleep"].side_effect = _sleep_raises_after(1)
 
-    with patch("alphalive.main.datetime") as m_dt:
+    with (
+        patch("alphalive.main.datetime") as m_dt,
+        patch("alphalive.health.create_health_server") as health,
+        patch.dict("os.environ", {"TRADING_PAUSED": "true"}),
+    ):
         m_dt.now.return_value = datetime(2024, 1, 2, 15, 57, tzinfo=ET)
         main_module.main(config_path="dummy.json")
 
     main_mocks["notifier"].send_daily_summary.assert_called_once()
+    main_mocks["state"].mark_eod_sent.assert_called_once_with("2024-01-02")
+    health.return_value.update_health_data.assert_called_with({"trading_paused": True})
 
 
 def test_main_multi_strategy_setup(main_mocks, sample_strategy_config):
