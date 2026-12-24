@@ -3111,7 +3111,7 @@ def test_compute_daily_stats_uses_confirmed_fills_not_submit_prices():
 # ---------------------------------------------------------------------------
 
 
-def _gated_buy(sample_strategy_config, real_bot_state, gate_result):
+def _gated_buy(sample_strategy_config, real_bot_state, gate_result, notifier=None):
     weekly_config = sample_strategy_config.model_copy(update={"timeframe": "1Week"})
     signal_engine = Mock()
     signal_engine.get_state.return_value = {}
@@ -3143,11 +3143,43 @@ def _gated_buy(sample_strategy_config, real_bot_state, gate_result):
             {weekly_config.ticker: order_manager},
             Mock(),  # alphasignal_client
             broker,
-            Mock(),
+            notifier or Mock(),
             main_module.GlobalRiskManager(),
             real_bot_state,
         )
     return weekly_config.ticker, order_manager
+
+
+@pytest.mark.parametrize(
+    "allowed, status, expected",
+    [
+        (True, "error_bypass", "bought without a sentiment check"),
+        (False, "error_bypass", "not bought"),
+        (True, "full_degraded_bypass", "bought without a sentiment check"),
+        (False, "misconfigured_block", "not bought"),
+        (True, "available_pass", None),
+        (False, "available_block", None),
+        (True, "no_data_bypass", None),
+    ],
+)
+def test_buy_during_an_alphasignal_failure_is_reported(
+    sample_strategy_config, real_bot_state, allowed, status, expected
+):
+    """For days every BUY was dropped, or sent unchecked, and only the log
+    file said so."""
+    notifier = Mock()
+    ticker, _ = _gated_buy(
+        sample_strategy_config,
+        real_bot_state,
+        (allowed, {"gate_status": status, "sentiment_score": None}),
+        notifier,
+    )
+    alerts = [c.args[0] for c in notifier.send_error_alert.call_args_list]
+    if expected is None:
+        assert alerts == []
+    else:
+        (alert,) = alerts
+        assert ticker in alert and expected in alert and status in alert
 
 
 def test_gate_pass_is_logged_at_info_with_score(

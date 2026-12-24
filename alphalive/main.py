@@ -27,6 +27,10 @@ from alphalive.config import (
     validate_all,
 )
 from alphalive.services.alphasignal_client import (
+    GATE_STATUS_ERROR_BYPASS,
+    GATE_STATUS_FULL_DEGRADED_BYPASS,
+    GATE_STATUS_INVALID_RESPONSE_BYPASS,
+    GATE_STATUS_MISCONFIGURED_BLOCK,
     IDENTITY_UNCHECKED,
     IDENTITY_UNREACHABLE,
     IDENTITY_WRONG_SERVICE,
@@ -59,7 +63,15 @@ logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
 
-# Timeframe-aware signal check intervals
+# Gate outcomes that mean AlphaSignal itself has a problem. "It knows nothing
+# about this ticker" is not one of them.
+ALPHASIGNAL_FAILURES = {
+    GATE_STATUS_ERROR_BYPASS,
+    GATE_STATUS_FULL_DEGRADED_BYPASS,
+    GATE_STATUS_INVALID_RESPONSE_BYPASS,
+    GATE_STATUS_MISCONFIGURED_BLOCK,
+}
+
 # Seconds to wait before repeating a signal check that failed. A 1Day/1Week
 # check that keeps failing gets five attempts between 09:35 and 09:59.
 CHECK_RETRY_DELAYS = (120, 240, 480, 480)
@@ -72,6 +84,7 @@ LATE_BAR_DELAYS = (30, 30, 60, 60)
 # applies from then on, until the position is gone.
 EXIT_RETRY_DELAYS = (120, 240, 480, 900)
 
+# Timeframe-aware signal check intervals
 TIMEFRAME_CHECK_INTERVALS = {
     "1Day": None,  # Handled by morning_check_done flag
     "1Hour": 60,  # Check every 60 minutes
@@ -1323,6 +1336,19 @@ def _check_signal_for_strategy(
                     f"Sentiment gate {'passed' if _sentiment_allowed else 'blocked'} "
                     f"for {strat_cfg.ticker} BUY - {_gate_detail}"
                 )
+
+                if _gate_status in ALPHASIGNAL_FAILURES:
+                    outcome = (
+                        "goes on to the risk checks and can be bought without a "
+                        "sentiment check"
+                        if _sentiment_allowed
+                        else "is not bought"
+                    )
+                    notifier.send_error_alert(
+                        f"⚠️ AlphaSignal gave no usable answer for {strat_cfg.ticker} "
+                        f"({_gate_status}). The BUY signal {outcome}. Check that "
+                        f"AlphaSignal is running and its URL is right."
+                    )
 
             if not _sentiment_allowed:
                 logger.info(f"Execution blocked by sentiment filter - {_gate_detail}")
