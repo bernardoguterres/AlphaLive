@@ -219,6 +219,31 @@ def test_check_trailing_stop_long(
     assert rm.check_trailing_stop(100.0, 110.0, 106.70, "long") is True
 
 
+def test_trailing_stop_of_a_short_position(risk_manager):
+    """For a short the best price is the lowest: 80, so the stop is at 84."""
+    risk_manager.risk_config.trailing_stop_enabled = True
+    risk_manager.risk_config.trailing_stop_pct = 5.0
+    assert risk_manager.check_trailing_stop(100.0, 80.0, 83.99, "short") is False
+    assert risk_manager.check_trailing_stop(100.0, 80.0, 84.0, "short") is True
+    assert risk_manager.check_trailing_stop(100.0, 80.0, 90.0, "short") is True
+
+
+def test_position_with_an_unknown_side_is_not_closed(risk_manager):
+    risk_manager.risk_config.trailing_stop_enabled = True
+    risk_manager.risk_config.trailing_stop_pct = 5.0
+    for price in (1.0, 1000.0):
+        assert risk_manager.check_stop_loss(100.0, price, "?") is False
+        assert risk_manager.check_take_profit(100.0, price, "?") is False
+        assert risk_manager.check_trailing_stop(100.0, 100.0, price, "?") is False
+
+
+def test_trailing_stop_without_a_percentage_is_not_triggered(risk_manager):
+    risk_manager.risk_config = risk_manager.risk_config.model_copy(
+        update={"trailing_stop_enabled": True, "trailing_stop_pct": None}
+    )
+    assert risk_manager.check_trailing_stop(100.0, 200.0, 1.0, "long") is False
+
+
 def test_check_daily_loss_limit(risk_manager):
     """Test daily loss limit check."""
     # max_daily_loss_pct = 3.0%
