@@ -1099,7 +1099,7 @@ class BotState:
                 return bar
         except (TypeError, ValueError):
             pass
-        logger.error(f"{ticker}: unreadable time of the last judged bar: {bar!r}")
+        logger.warning(f"{ticker}: unreadable time of the last judged bar: {bar!r}")
         return None
 
     @_synchronized
