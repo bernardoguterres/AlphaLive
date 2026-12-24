@@ -232,7 +232,8 @@ class TelegramCommandListener:
     def _handle_command(self, text: str):
         """Route commands to handlers with rate limiting."""
         parts = text.strip().split(maxsplit=1)
-        command = parts[0].lower() if parts else ""
+        # In a group Telegram appends the bot's name: "/pause@my_bot"
+        command = parts[0].lower().split("@")[0] if parts else ""
         arg = parts[1].strip().upper() if len(parts) > 1 else None
 
         # Rate limiting check
@@ -243,7 +244,11 @@ class TelegramCommandListener:
             if now - ts < self.rate_limit_window
         ]
 
-        if len(self.command_timestamps[self.chat_id]) >= self.rate_limit_max:
+        # /pause is the kill switch: it is never refused.
+        if (
+            command != "/pause"
+            and len(self.command_timestamps[self.chat_id]) >= self.rate_limit_max
+        ):
             logger.warning(f"Rate limit exceeded for chat_id {self.chat_id}")
             self.notifier.send_message(
                 "⚠️ <b>Rate limit exceeded</b>\n\n"

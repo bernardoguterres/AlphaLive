@@ -90,6 +90,20 @@ def hold(b, qty=100):
     assert ledger_qty(b.state) == qty
 
 
+def test_pause_is_never_rate_limited(bot):
+    b = bot()
+    for _ in range(12):
+        b.listener._handle_command("/help")
+    b.listener._handle_command("/pause")
+    assert b.rm.global_risk.is_manual_paused()
+
+
+def test_command_addressed_to_the_bot_in_a_group(bot):
+    b = bot()
+    b.listener._handle_command("/pause@my_trading_bot")
+    assert b.rm.global_risk.is_manual_paused()
+
+
 def _pause_line(text):
     return next(line for line in text.splitlines() if "Trading Paused" in line)
 
