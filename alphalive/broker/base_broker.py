@@ -19,7 +19,7 @@ class Position:
     symbol: str
     qty: float
     side: str  # "long" or "short"
-    avg_entry_price: float
+    avg_entry_price: Optional[float]  # None if the broker does not send it
     # None when the broker has no price for the holding (halted, delisted)
     current_price: Optional[float]
     unrealized_pl: Optional[float]

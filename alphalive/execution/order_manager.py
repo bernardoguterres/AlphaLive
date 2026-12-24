@@ -976,6 +976,11 @@ class OrderManager:
                 ):
                     buy = open_buy
             if buy is not None:
+                if not buy.get("close_waiting_since"):
+                    self.state.update_submission_intent(
+                        buy["intent_id"],
+                        close_waiting_since=datetime.now(ET).isoformat(),
+                    )
                 logger.warning(
                     f"Close for {ticker} deferred until entry order "
                     f"{buy.get('broker_order_id')} is cancelled ({reason})"
@@ -1119,18 +1124,26 @@ class OrderManager:
         ):
             return
         now = datetime.now(ET)
-        ages = [
-            (now - datetime.fromisoformat(i["created_at"])).total_seconds()
+        # An entry order can be old; what counts is how long the sale waits for it.
+        since = [
+            (
+                i["created_at"]
+                if i["side"] != "BUY" or status == "blocked"
+                else i.get("close_waiting_since")
+            )
             for i in self.state.list_open_intents()
-            if i["ticker"] == ticker and (i["side"] != "BUY" or status == "blocked")
+            if i["ticker"] == ticker
+        ]
+        ages = [
+            (now - datetime.fromisoformat(t)).total_seconds() for t in since if t
         ]
         if max(ages, default=0) < UNSOLD_ALERT_S:
             return
         if self.alert_due(f"unsold {ticker}"):
             self.notifier.send_error_alert(
                 f"⛔ {ticker}: the position is not sold yet, although it should be "
-                f"({reason}). An order from {max(ages) / 60:.0f} minutes ago is "
-                f"{result.get('fill_status') or status}. No second sell is sent. "
+                f"({reason}). For {max(ages) / 60:.0f} minutes an earlier order is "
+                f"{result.get('fill_status') or status}, and no other sell is sent. "
                 f"Check the order and the position at Alpaca."
             )
 

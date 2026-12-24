@@ -1508,12 +1508,18 @@ def _check_position_exits(
 
     if pos.current_price is not None:
         bot_state.set_position_high(ticker, pos.current_price)
-    known_high = bot_state.get_position_high(ticker) or pos.avg_entry_price
+    entry_price = pos.avg_entry_price
+    if entry_price is None:
+        recorded = bot_state.get_open_positions().get(ticker) or {}
+        entry_price = recorded.get("entry_price")
+    if entry_price is None:
+        raise ValueError("no entry price, so its stops could not be checked")
+    known_high = bot_state.get_position_high(ticker) or entry_price
 
     pos_dict = [
         {
             "ticker": ticker,
-            "avg_entry": pos.avg_entry_price,
+            "avg_entry": entry_price,
             "side": pos.side,
             "qty": pos.qty,
             "highest_since_entry": known_high,
@@ -1667,14 +1673,29 @@ def _sync_position_ledger(broker, bot_state, notifier) -> None:
 
     for symbol, pos in alpaca_by_ticker.items():
         if symbol not in ledger and symbol not in unresolved:
+            entry_price, note = pos.avg_entry_price, ""
+            if entry_price is None:
+                entry_price = pos.current_price
+                note = (
+                    " Alpaca sent no entry price. Stops are measured from the "
+                    "current price."
+                )
+            if entry_price is None:
+                logger.error(f"Startup sync: no price for {symbol}, not adopted")
+                notifier.send_alert(
+                    f"⚠️ Startup sync: Alpaca holds {symbol} ({pos.qty}) but sent "
+                    f"no entry price and no current price. It is not tracked and "
+                    f"has no stop-loss. Check the position at Alpaca."
+                )
+                continue
             logger.warning(
                 f"Startup sync: broker holds {symbol} ({pos.qty} @ "
-                f"${pos.avg_entry_price:.2f}) not in ledger - adopting it."
+                f"${entry_price:.2f}) not in ledger - adopting it.{note}"
             )
-            bot_state.record_position_open(symbol, pos.qty, pos.avg_entry_price)
+            bot_state.record_position_open(symbol, pos.qty, entry_price)
             notifier.send_alert(
                 f"ℹ️ Startup sync: adopted untracked position {symbol} "
-                f"({pos.qty} @ ${pos.avg_entry_price:.2f}) into the ledger."
+                f"({pos.qty} @ ${entry_price:.2f}) into the ledger.{note}"
             )
 
     for symbol in ledger:
@@ -1803,6 +1824,7 @@ def _run_position_reconciliation(
             if ticker in busy:
                 continue
             if ticker not in internal_tickers:
+                price = alpaca_pos["avg_entry_price"]
                 drift_detected = True
                 logger.critical(
                     f"POSITION DRIFT: Alpaca has {ticker} ({alpaca_pos['qty']} shares) "
@@ -1812,7 +1834,7 @@ def _run_position_reconciliation(
                     f"🚨 <b>CRITICAL: POSITION DRIFT DETECTED</b>\n\n"
                     f"<b>Ticker:</b> {ticker}\n"
                     f"<b>Alpaca Position:</b> {alpaca_pos['qty']} shares "
-                    f"@ ${alpaca_pos['avg_entry_price']:.2f}\n"
+                    f"@ {'$%.2f' % price if price is not None else 'unknown price'}\n"
                     f"<b>Bot Position:</b> NOT TRACKED\n\n"
                     f"⛔ <b>TRADING AUTO-PAUSED</b>\n"
                     f"Fix: Set TRADING_PAUSED=false in Railway after verifying positions."

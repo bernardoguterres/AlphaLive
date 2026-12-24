@@ -32,6 +32,7 @@ from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.broker.base_broker import OrderError
 from alphalive.execution.order_manager import OrderManager
 from alphalive.execution.risk_manager import GlobalRiskManager, RiskManager
+from alphalive.notifications.telegram_commands import TelegramCommandListener
 from alphalive.state import BotState, StateLockError
 from alphalive.strategy_schema import StrategySchema
 from alphalive.utils import retry
@@ -2654,3 +2655,137 @@ def test_position_that_is_not_visible_yet_does_not_count_as_closed(
     monkeypatch.setattr(om.broker, "get_position", lambda _: None)
     assert om.close_position("AAPL", "stop loss")["status"] == "blocked"
     assert submit(om, SELL).get("nothing_held") is None
+
+
+def _refuse_cancels(om, monkeypatch):
+    def refuse(order_id):
+        raise RuntimeError("order is not cancelable")
+
+    monkeypatch.setattr(om.broker, "cancel_order", refuse)
+
+
+def test_stop_loss_held_up_by_a_stuck_entry_order_is_reported(
+    sim, tmp_path, monkeypatch
+):
+    """40 of 100 shares bought, the rest of the order can't be cancelled, and
+    the price is below the stop: nothing was sold and nobody was told."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.notifier = Mock()
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=40, price=100.0)
+    om.sync_open_intents()
+    om.notifier.reset_mock()
+    _refuse_cancels(om, monkeypatch)
+    for minutes in (120, 121):  # the entry is old, the wait for it is not
+        with _minutes_later(monkeypatch, minutes):
+            assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    om.notifier.send_error_alert.assert_not_called()
+    for minutes in (125, 130):
+        with _minutes_later(monkeypatch, minutes):
+            om.close_position("AAPL", "stop loss")
+    (alert,) = om.notifier.send_error_alert.call_args_list
+    assert "not sold" in alert[0][0] and "5 minutes" in alert[0][0]
+
+
+def _without_prices(om, monkeypatch, *fields):
+    real_all, real_one = om.broker.get_all_positions, om.broker.get_position
+
+    def cut(position):
+        for field in fields:
+            setattr(position, field, None)
+        return position
+
+    monkeypatch.setattr(
+        om.broker, "get_all_positions", lambda: [cut(p) for p in real_all()]
+    )
+    monkeypatch.setattr(om.broker, "get_position", lambda t: cut(real_one(t)))
+
+
+def test_stop_loss_uses_the_recorded_entry_when_the_broker_sends_none(
+    sim, tmp_path, monkeypatch
+):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    _without_prices(om, monkeypatch, "avg_entry_price")
+    _exit_check(om, rm, state, market_data)
+    assert len(_sells(sim)) == 1
+
+
+@pytest.mark.parametrize("current", [80.0, None])
+def test_startup_with_an_unknown_position_without_an_entry_price(
+    sim, tmp_path, monkeypatch, current
+):
+    """Formatting the missing price ended the process, on every restart."""
+    om, rm, state, market_data = _held(sim, tmp_path)
+    state.record_position_close("AAPL")
+    ctl(sim, "price", symbol="AAPL", price=80.0)
+    _without_prices(
+        om, monkeypatch, "avg_entry_price", *([] if current else ["current_price"])
+    )
+    notifier = Mock()
+    main._sync_position_ledger(om.broker, state, notifier)
+    alert = notifier.send_alert.call_args[0][0]
+    assert "AAPL" in alert and "entry price" in alert
+    held = state.get_open_positions().get("AAPL")
+    if current:
+        assert (held["qty"], held["entry_price"]) == (100.0, 80.0)
+    else:
+        assert held is None
+
+
+def test_drift_halts_when_the_position_has_no_entry_price(sim, tmp_path, monkeypatch):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    state.record_position_close("AAPL")
+    _without_prices(om, monkeypatch, "avg_entry_price")
+    monkeypatch.setenv("TRADING_PAUSED", "false")
+    app_config = Mock(trading_paused=False)
+    main._run_position_reconciliation(
+        om.broker, {"AAPL": om}, app_config, Mock(), state
+    )
+    assert app_config.trading_paused is True
+    assert os.environ["TRADING_PAUSED"] == "true"
+
+
+def _telegram(om, rm):
+    return TelegramCommandListener(
+        "t",
+        "1",
+        om,
+        rm,
+        om.broker,
+        om.notifier,
+        om.config,
+        global_risk=rm.global_risk,
+        order_manager_map={"AAPL": om},
+        strategy_configs={"AAPL": om.config},
+    )
+
+
+@pytest.mark.parametrize("already_booked", [False, True])
+def test_close_all_covers_shares_the_broker_does_not_list_yet(
+    sim, tmp_path, monkeypatch, already_booked
+):
+    """The entry filled a moment ago and Alpaca's position list did not show it.
+    The answer was "Positions Closed", or "No open positions to close"."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.notifier = Mock()
+    listener = _telegram(om, rm)
+    submit(om, BUY)
+    if not already_booked:
+        listener._handle_command("/close_all")
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    if already_booked:
+        om.sync_open_intents()
+    real_all, real_one = om.broker.get_all_positions, om.broker.get_position
+    monkeypatch.setattr(om.broker, "get_all_positions", lambda: [])
+    monkeypatch.setattr(om.broker, "get_position", lambda ticker: None)
+    if already_booked:
+        listener._handle_command("/close_all")
+        assert "AAPL: 100 shares" in om.notifier.send_message.call_args[0][0]
+    listener._handle_command("/confirm_close")
+    answer = om.notifier.send_message.call_args[0][0]
+    assert "Incomplete" in answer and "Positions Closed" not in answer
+    monkeypatch.setattr(om.broker, "get_all_positions", real_all)
+    monkeypatch.setattr(om.broker, "get_position", real_one)
+    listener._handle_command("/close_all")
+    listener._handle_command("/confirm_close")
+    assert [o["qty"] for o in _sells(sim)] == [100.0]
