@@ -20,6 +20,7 @@ def mock_components():
     """Create mock components for command listener."""
     # Mock order manager
     order_manager = Mock()
+    order_manager.has_open_entry_order.return_value = False
     order_manager.order_history = [
         {
             "timestamp": datetime(2024, 3, 11, 9, 35, tzinfo=ET),
@@ -46,6 +47,7 @@ def mock_components():
     )
     risk_manager.trading_paused_manual = False
     risk_manager.trading_paused_by_circuit_breaker = False
+    risk_manager.degraded_mode = False
 
     # Mock broker
     broker = Mock()

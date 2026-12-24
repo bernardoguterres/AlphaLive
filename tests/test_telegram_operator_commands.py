@@ -1,0 +1,129 @@
+"""Telegram commands against the real order manager and the broker simulator."""
+
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from alphalive.notifications import telegram_commands
+from alphalive.notifications.telegram_commands import TelegramCommandListener
+from tests.broker_sim.alpaca_sim import AlpacaSim
+from tests.test_execution_lifecycle_sim import (
+    BUY,
+    _sells,
+    build,
+    ctl,
+    last_coid,
+    ledger_qty,
+    submit,
+)
+
+CHAT = "123456"
+
+
+@pytest.fixture
+def bot(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADING_PAUSED", "false")
+    monkeypatch.setenv("ALPHALIVE_BROKER_READ_ONLY", "false")  # simulator only
+    with AlpacaSim() as sim:
+        monkeypatch.setenv("ALPACA_DATA_URL", sim.url)
+        ctl(sim, "price", symbol="AAPL", price=100.0)
+
+        def start(overrides=None):
+            om, rm, state = build(sim, tmp_path / "state.json", overrides)
+            notifier = Mock()
+            listener = TelegramCommandListener(
+                "token",
+                CHAT,
+                om,
+                rm,
+                om.broker,
+                notifier,
+                om.config,
+                global_risk=rm.global_risk,
+                order_manager_map={"AAPL": om},
+                strategy_configs={"AAPL": om.config},
+            )
+            return SimpleNamespace(
+                sim=sim, om=om, rm=rm, state=state, listener=listener, notifier=notifier
+            )
+
+        yield start
+
+
+def said(b):
+    return [c.args[0] for c in b.notifier.send_message.call_args_list]
+
+
+def deliver(b, monkeypatch, *messages):
+    """Hand (text, seconds ago) pairs to the real poll loop in one update."""
+    result = [
+        {
+            "update_id": i,
+            "message": {
+                "chat": {"id": int(CHAT)},
+                "text": text,
+                "date": int(time.time() - ago),
+            },
+        }
+        for i, (text, ago) in enumerate(messages, 1)
+    ]
+    response = Mock(status_code=200)
+    response.json.return_value = {"ok": True, "result": result}
+    monkeypatch.setattr(telegram_commands.httpx, "get", lambda *a, **k: response)
+
+    def one_round(_):
+        b.listener._running = False
+
+    monkeypatch.setattr(
+        telegram_commands, "time", SimpleNamespace(time=time.time, sleep=one_round)
+    )
+    b.listener._running = True
+    b.listener._poll_loop()
+
+
+def hold(b, qty=100):
+    submit(b.om, BUY)
+    ctl(b.sim, "fill", client_order_id=last_coid(b.sim), qty=qty, price=100)
+    b.om.sync_open_intents()
+    assert ledger_qty(b.state) == qty
+
+
+def _pause_line(text):
+    return next(line for line in text.splitlines() if "Trading Paused" in line)
+
+
+@pytest.mark.parametrize("halt", ["env", "dashboard", "breaker", "degraded", "daily"])
+def test_status_names_every_halt(bot, monkeypatch, halt):
+    b = bot()
+    b.listener._handle_command("/status")
+    assert "No" in _pause_line(said(b)[-1])
+
+    if halt == "env":
+        monkeypatch.setenv("TRADING_PAUSED", "true")
+        expected = "TRADING_PAUSED"
+    elif halt == "dashboard":
+        b.state.set_dashboard_pause(True)
+        expected = "dashboard"
+    elif halt == "breaker":
+        b.rm.trading_paused_by_circuit_breaker = True
+        expected = "circuit breaker"
+    elif halt == "degraded":
+        b.rm.degraded_mode = True
+        expected = "degraded"
+    else:
+        b.rm.global_risk.global_daily_stats["strategies_halted"] = True
+        expected = "daily loss"
+    b.listener._handle_command("/status")
+    line = _pause_line(said(b)[-1])
+    assert "Yes" in line and expected.lower() in said(b)[-1].lower()
+
+
+def test_resume_reports_the_dashboard_kill_switch(bot):
+    b = bot()
+    b.state.set_dashboard_pause(True)
+    b.listener._handle_command("/pause")
+    b.listener._handle_command("/resume")
+    assert "Trading Resumed" not in said(b)[-1]
+    assert "dashboard" in said(b)[-1].lower()

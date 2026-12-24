@@ -317,20 +317,10 @@ class TelegramCommandListener:
             else:
                 positions_str = "  None"
 
-            # Get trading paused status - the global flag (reflects what
-            # /pause and /resume actually control) when available;
-            # otherwise ANY registered strategy's own manual-pause flag,
-            # so single-strategy deployments without a GlobalRiskManager
-            # still report truthfully rather than silently checking only
-            # the first configured strategy.
-            if self.global_risk is not None:
-                paused = self.global_risk.is_manual_paused()
-            else:
-                paused = any(
-                    getattr(rm, "trading_paused_manual", False)
-                    for rm in self.risk_manager_map.values()
-                )
-            paused_str = "Yes ⏸" if paused else "No ▶️"
+            # Every reason why no new position would be opened, not only the
+            # /pause flag: "No" has to mean that the bot can buy.
+            paused = [*self._manual_pause(), *self._describe_other_active_halts()]
+            paused_str = "Yes ⏸ - " + "; ".join(paused) if paused else "No ▶️"
 
             multi = len(self.strategy_configs) > 1
 
@@ -479,6 +469,17 @@ class TelegramCommandListener:
 
         self.notifier.send_message(message, parse_mode="HTML")
 
+    def _manual_pause(self) -> list:
+        """The Telegram /pause flag, as a halt description."""
+        if self.global_risk is not None:
+            paused = self.global_risk.manual_paused
+        else:
+            paused = any(
+                getattr(rm, "trading_paused_manual", False)
+                for rm in self.risk_manager_map.values()
+            )
+        return ["Telegram /pause"] if paused else []
+
     def _describe_other_active_halts(self) -> list:
         """Return human-readable descriptions of any halt still active
         after clearing the Telegram manual pause, so /resume never claims
@@ -492,6 +493,9 @@ class TelegramCommandListener:
             halts.append("TRADING_PAUSED environment variable is malformed")
 
         if self.global_risk is not None:
+            state = getattr(self.global_risk, "bot_state", None)
+            if state is not None and state.check_dashboard_paused():
+                halts.append("dashboard kill switch")
             stats = self.global_risk.get_global_stats()
             if stats.get("strategies_halted"):
                 halts.append(
@@ -506,6 +510,8 @@ class TelegramCommandListener:
         else:
             if getattr(self.risk_manager, "trading_paused_by_circuit_breaker", False):
                 halts.append("Consecutive-loss circuit breaker")
+            if getattr(self.risk_manager, "degraded_mode", False):
+                halts.append("Broker degraded mode")
             halts.extend(self._cost_limit_halts(self.risk_manager))
 
         return halts
