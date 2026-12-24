@@ -212,6 +212,17 @@ def test_main_dashboard_pause_blocks_entries_but_keeps_exits_running(main_mocks)
     assert main_mocks["broker"].get_all_positions.called  # exit checks ran
 
 
+def test_main_loop_syncs_the_orders_on_every_pass(main_mocks):
+    main_mocks["broker"].is_market_open.return_value = True
+    main_mocks["sleep"].side_effect = _sleep_raises_after(3)
+    with patch("alphalive.main.datetime") as m_dt, patch(
+        "alphalive.main._sync_orders", return_value=[]
+    ) as sync, patch("alphalive.main._run_position_reconciliation"):
+        m_dt.now.return_value = datetime(2024, 1, 2, 10, 0, tzinfo=ET)
+        main_module.main(config_path="dummy.json")
+    assert sync.call_count >= 3
+
+
 def test_main_market_open_runs_signal_and_exit_checks(main_mocks):
     main_mocks["broker"].is_market_open.return_value = True
     main_mocks["sleep"].side_effect = _sleep_raises_after(1)

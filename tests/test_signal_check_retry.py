@@ -932,3 +932,16 @@ def test_bar_that_was_judged_before_is_not_judged_again(
         assert rig.state.get_daily_eval_date(rig.ticker) == "2024-01-09"
     else:
         assert alerts == []
+
+
+def test_last_attempt_for_a_bar_is_the_last_before_the_next_one(sample_strategy_dict):
+    """Each 15-minute bar has its own attempts. A check that failed every time
+    never reached its last attempt, which leaves out what cannot be judged, so
+    the strategy stopped deciding for good."""
+    sample_strategy_dict["timeframe"] = "15Min"
+    config = StrategySchema(**sample_strategy_dict)
+    at = OPEN.replace(hour=10, minute=0, second=5)
+    attempts = [at]
+    while due := main_module._next_check_attempt(config, attempts[-1], len(attempts) - 1):
+        attempts.append(due)
+    assert [f"{a:%H:%M}" for a in attempts] == ["10:00", "10:02", "10:06", "10:14"]

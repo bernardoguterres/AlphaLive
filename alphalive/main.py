@@ -1092,6 +1092,12 @@ def _next_check_attempt(
     # without it, so leave time for one slow pass before 10:00.
     if periodic and (due.hour != 9 or (late_bar and due.minute > 54)):
         return None
+    if not periodic and not late_bar:
+        # The next bar has its own attempts, so this one gets no more then.
+        interval = TIMEFRAME_CHECK_INTERVALS[strat_cfg.timeframe]
+        left = (interval - now_et.minute % interval) * 60 - now_et.second
+        if due >= now_et + timedelta(seconds=left):
+            return None
     return due
 
 
