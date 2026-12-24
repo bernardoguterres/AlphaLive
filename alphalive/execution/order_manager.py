@@ -1584,10 +1584,10 @@ class OrderManager:
         Returns:
             Limit price
         """
-        if side.upper() == "BUY":
-            return current_price * (1 + offset_pct / 100)
-        else:
-            return current_price * (1 - offset_pct / 100)
+        sign = 1 if side.upper() == "BUY" else -1
+        price = current_price * (1 + sign * offset_pct / 100)
+        # Alpaca refuses prices with more than 2 decimals (4 below $1).
+        return round(price, 2 if price >= 1 else 4)
 
     def check_exits(
         self, positions: List[Dict[str, Any]], current_prices: Dict[str, float]

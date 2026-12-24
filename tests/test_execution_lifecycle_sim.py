@@ -2273,3 +2273,13 @@ def test_holding_the_sdk_cannot_parse_does_not_disable_other_stops(
     assert om.broker.get_position("ZZZZ") == held["ZZZZ"]
     _exit_check(om, rm, state, market_data)
     assert [o["symbol"] for o in _sells(sim)] == ["AAPL"]
+
+
+@pytest.mark.parametrize(
+    "price,side,expected", [(187.23, "BUY", 187.42), (0.5123, "SELL", 0.5118)]
+)
+def test_limit_price_has_no_more_decimals_than_alpaca_accepts(
+    sim, tmp_path, price, side, expected
+):
+    om, _, _ = build(sim, tmp_path / "s.json", {"execution": {"order_type": "limit"}})
+    assert om._calculate_limit_price(price, side, 0.1) == expected
