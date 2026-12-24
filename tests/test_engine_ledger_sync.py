@@ -1078,3 +1078,27 @@ def test_vwap_protective_shadow_survives_flat_ledger_restart(
     assert result["signal"] == "HOLD"
     assert result["shadow_exit"] is True
     assert restarted.get_state()["vwap_position"] == 0
+
+
+@pytest.mark.parametrize(
+    "strategy", ["bollinger_rsi_combo", "trend_adaptive_rsi", "greenblatt_weekly"]
+)
+def test_protective_shadow_survives_flat_ledger_restart(temp_state_file, strategy):
+    """The strategy is still long in its own terms after a protective exit. A
+    restart must not turn that into "flat, free to buy again"."""
+    config = _make_strategy_config(strategy, {})
+    engine = SignalEngine(config)
+    state = BotState(temp_state_file)
+    state.record_position_open(config.ticker, qty=10, entry_price=100.0)
+    main_module._sync_engines_with_ledger({config.ticker: engine}, state)
+    state.record_position_close(config.ticker)
+    assert engine.on_protective_exit(datetime(2024, 1, 10, 11, 0, tzinfo=ET))
+    state.save_engine_state(config.ticker, engine.get_state())
+
+    restarted = SignalEngine(config)
+    main_module._restore_engine_states(
+        [config], {config.ticker: restarted}, BotState(temp_state_file)
+    )
+
+    assert restarted.get_state() == engine.get_state()
+    assert restarted._in_position is True and restarted._shadow_position is True

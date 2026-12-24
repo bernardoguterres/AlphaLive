@@ -41,6 +41,7 @@ from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.broker.transport import READ_ONLY_ENV
 from alphalive.data.market_data import MarketDataFetcher, DataStaleError
 from alphalive.strategy.signal_engine import (
+    SHADOW_STRATEGIES,
     SMA_200_BEAR_FILTER_MIN_BARS,
     SignalEngine,
     bear_market_filter_enabled,
@@ -355,7 +356,7 @@ def _restore_engine_states(
     The persisted engine state is only trusted when the position ledger (which
     _sync_position_ledger just reconciled with the broker) agrees:
     - ledger has no position  -> clear phantom longs, preserving an active
-      VWAP protective-exit shadow
+      protective-exit shadow
     - ledger has a position   -> engine must be in-position; if the saved state
       is missing/flat (e.g. state written by an older version), rebuild it from
       the ledger entry price and the tracked position high.
@@ -382,13 +383,16 @@ def _restore_engine_states(
 
         if ledger_entry is None:
             if saved:
-                # A protective VWAP close leaves a strategy position until
-                # reversion. The broker position is already flat.
+                # After a protective close the strategy stays long in its own
+                # terms until its own exit. The broker position is already flat.
                 if (
-                    strategy_config.strategy.name == "vwap_reversion"
+                    strategy_config.strategy.name in SHADOW_STRATEGIES
                     and saved.get("shadow_position")
                     and saved.get("in_position")
-                    and saved.get("vwap_position") == 1
+                    and (
+                        strategy_config.strategy.name != "vwap_reversion"
+                        or saved.get("vwap_position") == 1
+                    )
                 ):
                     engine.restore_state(saved)
                     continue
