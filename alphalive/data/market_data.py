@@ -213,6 +213,15 @@ class MarketDataFetcher:
             elif str(df.index.tz) != "America/New_York":
                 df.index = df.index.tz_convert(ET)
 
+            prices = df[["open", "high", "low", "close"]]
+            usable = ((prices > 0) & (prices < math.inf)).all(axis=1)
+            if not usable.all():
+                logger.warning(
+                    f"{ticker}: left out {int((~usable).sum())} bar(s) with an "
+                    f"impossible price, the last of {df.index[~usable][-1]}"
+                )
+                df = df[usable]
+
             # Completed bars only (see module docstring).
             df = self._drop_incomplete_bars(
                 df, fetch_tf_name(timeframe), datetime.now(ET)

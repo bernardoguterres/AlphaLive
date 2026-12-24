@@ -111,6 +111,49 @@ def test_get_latest_bars_success(
     assert market_data_fetcher.cache["AAPL"]["timeframe"] == "1Day"
 
 
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("column", ["open", "high", "low", "close"])
+def test_bar_with_an_impossible_price_is_left_out(
+    market_data_fetcher, mock_alpaca_client, sample_bars_data, column, value, caplog
+):
+    """One close of 0 distorted every indicator for weeks: in a comparison it
+    hid 12 of 2,800 exits and added 7 entries."""
+    clean = sample_bars_data.copy()
+    bad = clean.index[60]
+    sample_bars_data.loc[bad, column] = value
+    mock_alpaca_client.get_stock_bars.return_value = Mock(df=sample_bars_data)
+
+    result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=200)
+
+    assert bad[1] not in result.index
+    others = clean.droplevel(0).drop(index=bad[1])
+    pd.testing.assert_series_equal(
+        result["close"],
+        others["close"].loc[result.index],
+        check_names=False,
+        check_freq=False,
+    )
+    assert "impossible price" in caplog.text
+
+
+def test_newest_bar_with_an_impossible_price_counts_as_missing(
+    market_data_fetcher, mock_alpaca_client
+):
+    """Then the check waits for the corrected bar, as for a late one."""
+    days = pd.bdate_range("2023-10-02", "2024-01-11", tz=ET)
+    df = pd.DataFrame(
+        {c: 100.0 for c in ("open", "high", "low", "close")} | {"volume": 1e6},
+        index=days,
+    )
+    df.iloc[-1, df.columns.get_loc("close")] = 0.0
+    mock_alpaca_client.get_stock_bars.return_value = Mock(df=df)
+    with patch("alphalive.data.market_data.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2024, 1, 12, 9, 35, tzinfo=ET)
+        result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=50)
+    assert result.index[-1].date().isoformat() == "2024-01-10"
+    assert result.attrs["missing_bar"].date().isoformat() == "2024-01-11"
+
+
 def test_get_latest_bars_from_cache(market_data_fetcher, sample_bars_data):
     """Test cache hit on second request."""
     # Manually populate cache
