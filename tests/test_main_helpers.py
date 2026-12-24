@@ -466,6 +466,12 @@ def test_check_signal_for_strategy_1day_skips_outside_window(sample_strategy_con
 # ---------------------------------------------------------------------------
 
 
+def _order_manager():
+    """An unset timeout is a Mock. Waiting on that fails, but only when the
+    worker has not finished yet."""
+    return Mock(risk=Mock(signal_timeout_seconds=5))
+
+
 def _weekly_check(
     weekly_config,
     now_et,
@@ -499,7 +505,7 @@ def _weekly_check(
         {},
         market_data,
         {weekly_config.ticker: signal_engine},
-        {weekly_config.ticker: Mock()},
+        {weekly_config.ticker: _order_manager()},
         None,
         Mock(),
         Mock(),
@@ -614,7 +620,7 @@ def test_weekly_key_marked_complete_on_blocked_signal(
     market_data = Mock()
     market_data.get_latest_bars.return_value = _make_ohlcv_df()
     market_data.get_current_price.return_value = 105.0
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {
         "status": "blocked",
         "reason": "max positions",
@@ -660,7 +666,7 @@ def test_weekly_key_marked_complete_even_if_order_intent_becomes_uncertain(
     market_data = Mock()
     market_data.get_latest_bars.return_value = _make_ohlcv_df()
     market_data.get_current_price.return_value = 105.0
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {
         "status": "error",
         "reason": "uncertain - quarantined",
@@ -730,7 +736,7 @@ def test_weekly_evaluation_exception_does_not_mark_complete(
         {},
         market_data,
         {weekly_config.ticker: signal_engine},
-        {weekly_config.ticker: Mock()},
+        {weekly_config.ticker: _order_manager()},
         None,
         Mock(),
         Mock(),
@@ -785,7 +791,7 @@ def test_weekly_failure_then_retry_same_day_succeeds(
         {},
         market_data2,
         {weekly_config.ticker: signal_engine},
-        {weekly_config.ticker: Mock()},
+        {weekly_config.ticker: _order_manager()},
         None,
         Mock(),
         Mock(),
@@ -906,7 +912,7 @@ def test_daily_strategy_scheduling_unaffected_by_weekly_change(
         {},
         market_data,
         {sample_strategy_config.ticker: signal_engine},
-        {sample_strategy_config.ticker: Mock()},
+        {sample_strategy_config.ticker: _order_manager()},
         None,
         Mock(),
         Mock(),
@@ -1014,7 +1020,7 @@ def test_weekly_persistence_failure_halts_trading_and_alerts(
                 {},
                 market_data,
                 {weekly_config.ticker: signal_engine},
-                {weekly_config.ticker: Mock()},
+                {weekly_config.ticker: _order_manager()},
                 None,
                 Mock(),
                 notifier,
@@ -1133,7 +1139,7 @@ def test_check_signal_for_strategy_hold_signal_no_order(sample_strategy_config):
         "reason": "no edge",
     }
     signal_engine_map = {sample_strategy_config.ticker: signal_engine}
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager_map = {sample_strategy_config.ticker: order_manager}
     morning_checks_done = set()
 
@@ -1170,7 +1176,7 @@ def test_check_signal_for_strategy_buy_signal_executes_order(sample_strategy_con
     }
     signal_engine_map = {sample_strategy_config.ticker: signal_engine}
 
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {
         "status": "success",
         "order_id": "o1",
@@ -1225,7 +1231,7 @@ def test_check_signal_for_strategy_buy_signal_blocked(sample_strategy_config):
     }
     signal_engine_map = {sample_strategy_config.ticker: signal_engine}
 
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {
         "status": "blocked",
         "reason": "risk limit",
@@ -1269,7 +1275,7 @@ def test_check_signal_for_strategy_buy_signal_error_status(sample_strategy_confi
     }
     signal_engine_map = {sample_strategy_config.ticker: signal_engine}
 
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {
         "status": "error",
         "reason": "broker down",
@@ -1583,7 +1589,7 @@ def test_check_signal_for_strategy_with_pre_execution_checks_blocked(
         "reason": "ma cross",
     }
     signal_engine_map = {sample_strategy_config.ticker: signal_engine}
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager_map = {sample_strategy_config.ticker: order_manager}
 
     alphasignal_client = Mock()
@@ -1652,7 +1658,7 @@ def test_sentiment_block_log_distinguishes_missing_evidence(
             {},
             market_data,
             {sample_strategy_config.ticker: signal_engine},
-            {sample_strategy_config.ticker: Mock()},
+            {sample_strategy_config.ticker: _order_manager()},
             Mock(),
             Mock(),
             Mock(),
@@ -2260,7 +2266,7 @@ def _run_signal_check_with_result(
         "confidence": 0.8,
         "reason": "test",
     }
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.dry_run = dry_run
     order_manager.execute_signal.return_value = exec_result
 
@@ -2821,7 +2827,7 @@ def test_sell_signal_is_never_sentiment_gated(sample_strategy_config):
             "confidence": 1.0,
             "reason": "x",
         }
-        om = Mock()
+        om = _order_manager()
         om.execute_signal.return_value = {"status": "success", "order_id": "o"}
         broker = Mock()
         broker.get_account.return_value = Mock(equity=100000.0)
@@ -2861,7 +2867,7 @@ def test_global_daily_loss_halt_blocks_entries_but_not_strategy_sells(
         "confidence": 0.8,
         "reason": "x",
     }
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {"status": "success"}
     broker = Mock()
     broker.get_account.return_value = Mock(equity=100000.0)
@@ -2924,7 +2930,7 @@ def test_sentiment_timeout_block_under_closed_policy_is_final_for_the_day(
         "confidence": 0.8,
         "reason": "x",
     }
-    om = Mock()
+    om = _order_manager()
     blocked = (
         False,
         {
@@ -3036,7 +3042,7 @@ def _gated_buy(sample_strategy_config, real_bot_state, gate_result):
     market_data = Mock()
     market_data.get_latest_bars.return_value = _make_ohlcv_df()
     market_data.get_current_price.return_value = 105.0
-    order_manager = Mock()
+    order_manager = _order_manager()
     order_manager.execute_signal.return_value = {"status": "blocked", "reason": "x"}
     broker = Mock()
     broker.get_account.return_value = Mock(equity=100000.0)
