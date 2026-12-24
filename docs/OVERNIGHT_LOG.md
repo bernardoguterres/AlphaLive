@@ -2,7 +2,7 @@
 
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
-- **Status:** finished (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
+- **Status:** finished at 11:35 UTC (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
 - **Next:** nothing is half done. To go on: compare a week on the paper account with AlphaLab, decide the points under "Needs Bernardo", finish the mutation run of `order_manager.py` from line 1,328.
 
 ## Final report
@@ -38,7 +38,7 @@ Eight, under "Needs Bernardo". Most important: the daily loss limit ignores open
 | AlphaLive | 1247 | 1760 passed |
 | AlphaSignal | 500 | 530 passed |
 
-No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. The three branches have 143 new commits (AlphaLab 23, AlphaLive 111, AlphaSignal 9). Author and committer of every one is Bernardo Guterres.
+No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. The three branches have 144 new commits (AlphaLab 23, AlphaLive 112, AlphaSignal 9). Author and committer of every one is Bernardo Guterres.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -232,7 +232,7 @@ AlphaLive, after the third review and section B:
 - **Ninth, tenth and eleventh independent reviews**, of the changes since the eighth, the intraday start and the last fixes. 113 runs of orders, partial fills, lost answers, `/close_all` in a second thread and restarts, and 6,000 random moments between 2018 and 2028 for the age of the data: no double order, no short position, no lost exit. Restarts in every minute from 09:30 to 11:04 gave one decision each. Their findings are items 107 to 115; what was left is under known limits.
 - **Mutation testing of `order_manager.py`**, lines 1 to 1,327 of about 2,460; the rest was not reached. The gaps that matter have tests now: late answers, a pause that cancels sells, a lost order that holds back a close, drift beside a failed lookup, the time an order has been missing. The code itself was right.
 - **Daily strategies with AlphaSignal and 67 hard kills**, 25 days, on tonight's version: ledger equal to the broker, no open order left. The trades that differ from AlphaLab were blocked by the sentiment gate, or AlphaLab was waiting after a stop-loss from before the start.
-- **Hourly and 15-minute strategies on the final version** (`040e741`). Five calm days: 46 of 47 trades equal, the other a position AlphaLab held from before. Four days with outages: all 36 equal, plus one trade AlphaLab did not take because it was still waiting after a stop-loss. Four days with 27 hard kills and AlphaSignal: no violation, ledger equal to the broker.
+- **Hourly and 15-minute strategies on the final version** (`040e741`). Five calm days: 46 of 47 trades equal, the other a position AlphaLab held from before. Four days with outages: all 36 equal, plus one trade AlphaLab did not take because it was still waiting after a stop-loss. Four days with 27 hard kills and AlphaSignal: no violation, ledger equal to the broker. Six more runs with hard kills, broker outages, tight stops, the clock changes, and the bot off at the open or for whole mornings, and one calm run with daily strategies: the same result.
 
 ## Needs Bernardo
 
