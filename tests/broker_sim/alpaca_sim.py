@@ -24,7 +24,9 @@ control call changes it. Control endpoints (JSON POST under /sim/):
     /sim/fault          {"path", "method", "mode", "count", "seconds"}
                         mode: "delay" (sleep then answer), "error404", "error500",
                         "accept_then_drop" (POST /v2/orders: create the order,
-                        then sleep `seconds` so the client times out)
+                        then sleep `seconds` so the client times out),
+                        "accept_then_error" (create the order, answer `status`),
+                        "refuse" (answer `status` and `message`, no order)
     /sim/clock          {"is_open"}
     /sim/reset          {"cash"}
     GET /sim/state      orders, positions, executions, cash, request log
@@ -465,6 +467,11 @@ def make_handler(state: SimState):
             if path == "/v2/orders" and method == "POST":
                 if fault and fault["mode"] == "accept_then_drop":
                     time.sleep(fault["seconds"])  # client times out; order exists
+                if fault and fault["mode"] == "accept_then_error":
+                    return self._send(
+                        fault["status"],
+                        {"code": fault["status"] * 100000, "message": "upstream"},
+                    )
                 return self._send(200, payload)
             return self._send(404, {"message": f"sim: no route {method} {path}"})
 

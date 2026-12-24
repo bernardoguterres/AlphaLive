@@ -113,6 +113,14 @@ def install_request_timeout(
                 "no _session to guard - refusing to continue."
             )
         return False
+    # alpaca-py silently resends a request answered with 504. For an order that
+    # hides an attempt the broker may have accepted, so leave 5xx to our own
+    # retry, which keeps track of it.
+    codes = getattr(client, "_retry_codes", None)
+    if isinstance(codes, (list, tuple)):
+        client._retry_codes = [code for code in codes if code < 500]
+    else:
+        logger.warning("alpaca-py client has no _retry_codes: its own retry stays on")
     adapter = _TimeoutAdapter(timeout, read_only=read_only)
     session.mount("https://", adapter)
     session.mount("http://", adapter)

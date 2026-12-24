@@ -367,6 +367,20 @@ def test_refusal_after_a_lost_response_is_not_final_on_one_404(
     assert len(sim.client_ids()) == 1
 
 
+def test_504_after_acceptance_is_not_hidden_by_the_sdk(sim, tmp_path, no_backoff):
+    """alpaca-py retried a 504 by itself, so the refusal of that retry looked
+    like the only answer and the accepted order was disowned."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    ctl(
+        sim, "fault", path="/v2/orders", method="POST", mode="accept_then_error",
+        status=504,
+    )
+    refuse_orders(sim, "invalid qty", status=422)
+    assert submit(om, BUY)["status"] == "success"
+    assert len(sim.client_ids()) == 1
+    assert state.list_open_intents()[0]["status"] == "submitted"
+
+
 def test_recovered_close_that_already_died_is_an_error(sim, tmp_path, no_backoff):
     om, rm, state = build(sim, tmp_path / "s.json")
     submit(om, BUY)
