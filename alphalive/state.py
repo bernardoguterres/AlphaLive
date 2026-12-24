@@ -923,6 +923,18 @@ class BotState:
         return result
 
     @_synchronized
+    def daily_pnl_except(self, tickers: set) -> float:
+        """Result realised today by all other tickers."""
+        today = datetime.now(ET).strftime("%Y-%m-%d")
+        return sum(
+            float(counters.get("daily_pnl") or 0.0)
+            for ticker, counters in self.state.get("risk_counters", {}).items()
+            if ticker not in tickers
+            and isinstance(counters, dict)
+            and counters.get("date") == today
+        )
+
+    @_synchronized
     def get_risk_counters(self, key: str, today: str) -> Optional[Dict[str, Any]]:
         """Return persisted RiskManager counters for `key` if they belong to
         `today` (ET date string), else None."""

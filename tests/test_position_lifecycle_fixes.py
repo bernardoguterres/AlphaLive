@@ -357,6 +357,20 @@ def test_sale_without_a_strategy_leaves_the_counters_of_the_first_one(sim, tmp_p
     assert risk.can_trade("AAPL", "BUY", 1000.0, 0, 0)[0] is False
 
 
+def test_loss_without_a_strategy_counts_towards_the_portfolio_limit(sim, tmp_path):
+    broker, state, g, n, oms, engs = _stack(sim, tmp_path / "state.json")
+    _ctl(sim, "price", symbol="MSFT", price=10.0)
+    broker.place_market_order("MSFT", 10, "buy", client_order_id="manual-1")
+    _ctl(sim, "fill", client_order_id="manual-1", qty=10, price=10.0)
+    M._sync_position_ledger(broker, state, n)
+    assert g.check_global_daily_loss(1000.0, 5.0)[0] is True
+    oms["AAPL"].close_position("MSFT", reason="/close_all")
+    _ctl(sim, "fill", client_order_id=sim.client_ids()[-1], qty=10, price=1.0)
+    M._sync_orders(oms, state)
+    assert g.check_global_daily_loss(1000.0, 5.0)[0] is False  # 9% lost
+    assert oms["AAPL"].risk.daily_pnl == 0.0
+
+
 def test_one_failing_ticker_does_not_stop_the_order_sync_of_the_others(tmp_path):
     broken, working = Mock(), Mock()
     broken.sync_open_intents.side_effect = ConnectionError("down")

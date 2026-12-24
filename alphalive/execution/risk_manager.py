@@ -1313,6 +1313,12 @@ class GlobalRiskManager:
         total_pnl = sum(
             manager.daily_pnl for manager in self.strategy_managers.values()
         )
+        if self.bot_state is not None:
+            # Tickers without a strategy, sold with /close_all for example.
+            others = self.bot_state.daily_pnl_except(
+                {m._state_key for m in self.strategy_managers.values()}
+            )
+            total_pnl += others if isinstance(others, (int, float)) else 0.0
 
         start_equity = self.global_daily_stats["start_equity"]
         total_pnl_pct = (total_pnl / start_equity) * 100
