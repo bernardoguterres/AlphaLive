@@ -2,8 +2,8 @@
 
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
-- **Status:** running (cut off by the usage limit from 04:45 to 05:42 UTC)
-- **Next:** judge the ninth review (changes `5a514ea` to `4741288`), have `5fb5a1c` and `5bc132b` reviewed, finish the mutation run of `order_manager.py`, more intraday runs of the whole system, and at 11:42 UTC the final suites and report.
+- **Status:** running (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
+- **Next:** judge the ninth review (changes `5a514ea` to `4741288`) and the tenth (`5fb5a1c`, `5bc132b`), judge the mutation run of `order_manager.py` from line 1128, and at about 11:25 UTC start the final suites and the report.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -139,6 +139,7 @@ AlphaLive, after the third review and section B:
 `c8c40de` holds five fixes although its message names one: an earlier commit was refused, and its changes went along with the next one. I do not rewrite pushed history.
 
 **Mistakes made tonight and undone:** (1) A test of the AlphaLab API overwrote your notification settings (`alphalab/backend/configs/app_settings.json`), and the file went out with `e0815b5`. `5fd9472` restores it exactly. No secret was involved. (2) From 07:08 to 07:29 UTC `/dev/null` of the test machine was an ordinary file, because I named it as the output of a tool that replaces its output file. Git then failed now and then, which showed up as one failing test. It is a device again, the three repositories are intact, and the affected tests pass. Only the test machine was concerned.
+106. **Another answer at the AlphaSignal address kept the bot from starting** (high, money). While AlphaSignal is not deployed, its host answers with a 404 page. The bot took that for a wrong address and ended at every start, so open positions had no stops. With an open position it now starts, sends an alert and blocks every entry; without positions it still refuses to start. Test: `test_wrong_alphasignal_answer_does_not_leave_positions_without_stops`. `95fe229`
 
 ## Checked, no bug found
 
