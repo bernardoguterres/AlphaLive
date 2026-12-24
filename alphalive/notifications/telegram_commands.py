@@ -22,6 +22,13 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 
 
+# Telegram keeps undelivered messages for a day and hands them all over when the
+# bot is back. A request to sell or to resume trading does not hold that long.
+STALE_COMMAND_S = 300
+TIME_BOUND_COMMANDS = ("/close_all", "/confirm_close", "/resume")
+CONFIRM_WINDOW_S = 60
+
+
 def _shares(qty) -> str:
     """Share count without losing a fraction: 10, 0.4567."""
     return f"{float(qty):.6f}".rstrip("0").rstrip(".")
@@ -199,7 +206,7 @@ class TelegramCommandListener:
                             text = msg.get("text", "").strip()
                             if text:
                                 logger.info(f"Received command: {text}")
-                                self._handle_command(text)
+                                self._handle_command(text, msg.get("date"))
                         else:
                             # Log ignored message for security monitoring
                             logger.warning(
@@ -229,8 +236,12 @@ class TelegramCommandListener:
 
             time.sleep(5)
 
-    def _handle_command(self, text: str):
-        """Route commands to handlers with rate limiting."""
+    def _handle_command(self, text: str, sent_at: float = None):
+        """Route commands to handlers with rate limiting.
+
+        sent_at is when the operator sent the message (epoch seconds, from
+        Telegram); None means now.
+        """
         parts = text.strip().split(maxsplit=1)
         # In a group Telegram appends the bot's name: "/pause@my_bot"
         command = parts[0].lower().split("@")[0] if parts else ""
@@ -238,6 +249,8 @@ class TelegramCommandListener:
 
         # Rate limiting check
         now = time.time()
+        if sent_at is None:
+            sent_at = now
         self.command_timestamps[self.chat_id] = [
             ts
             for ts in self.command_timestamps[self.chat_id]
@@ -260,6 +273,16 @@ class TelegramCommandListener:
 
         self.command_timestamps[self.chat_id].append(now)
 
+        if command in TIME_BOUND_COMMANDS and now - sent_at > STALE_COMMAND_S:
+            minutes = int((now - sent_at) // 60)
+            logger.warning(f"{command} ignored: sent {minutes} minutes ago")
+            self.notifier.send_message(
+                f"⚠️ {command} was sent {minutes} minutes ago, while the bot could "
+                f"not read it. It was not carried out. Send it again if you still "
+                f"want it."
+            )
+            return
+
         try:
             if command == "/status":
                 self._cmd_status()
@@ -268,9 +291,9 @@ class TelegramCommandListener:
             elif command == "/resume":
                 self._cmd_resume()
             elif command == "/close_all":
-                self._cmd_close_all()
+                self._cmd_close_all(sent_at)
             elif command == "/confirm_close":
-                self._cmd_confirm_close()
+                self._cmd_confirm_close(sent_at)
             elif command == "/config":
                 self._cmd_config(arg)
             elif command == "/performance":
@@ -545,7 +568,7 @@ class TelegramCommandListener:
             )
         return out
 
-    def _cmd_close_all(self):
+    def _cmd_close_all(self, sent_at: float):
         """Handle /close_all command (ask for confirmation first).
 
         Operates across every configured strategy: broker.get_all_positions()
@@ -560,7 +583,7 @@ class TelegramCommandListener:
 
         # Set pending flag and timestamp for expiry check
         self._pending_close_all = True
-        self._close_all_requested_at = time.time()
+        self._close_all_requested_at = sent_at
 
         pos_list = "\n".join(
             [f"  • {pos.symbol}: {_shares(pos.qty)} shares" for pos in positions]
@@ -578,7 +601,7 @@ class TelegramCommandListener:
             parse_mode="HTML",
         )
 
-    def _cmd_confirm_close(self):
+    def _cmd_confirm_close(self, sent_at: float):
         """Handle /confirm_close command.
 
         Each position is closed through the OrderManager that actually owns
@@ -603,7 +626,7 @@ class TelegramCommandListener:
             )
             return
 
-        if time.time() - self._close_all_requested_at > 60:
+        if sent_at - self._close_all_requested_at > CONFIRM_WINDOW_S:
             self._pending_close_all = False
             self.notifier.send_message(
                 "Confirmation window expired (60 s). Use /close_all again."

@@ -90,6 +90,40 @@ def hold(b, qty=100):
     assert ledger_qty(b.state) == qty
 
 
+def test_old_close_all_is_not_carried_out_after_a_restart(bot, monkeypatch):
+    """Telegram keeps messages for a day. A bot that was down must not sell on
+    a request from hours ago."""
+    b = bot()
+    hold(b)
+    deliver(
+        b, monkeypatch, ("/close_all", 8 * 3600), ("/confirm_close", 8 * 3600 - 20)
+    )
+    assert _sells(b.sim) == []
+    assert "not carried out" in said(b)[-1]
+
+
+def test_fresh_close_all_sells(bot, monkeypatch):
+    b = bot()
+    hold(b)
+    deliver(b, monkeypatch, ("/close_all", 20), ("/confirm_close", 5))
+    assert len(_sells(b.sim)) == 1
+
+
+def test_confirmation_window_counts_from_the_messages(bot, monkeypatch):
+    b = bot()
+    hold(b)
+    deliver(b, monkeypatch, ("/close_all", 200), ("/confirm_close", 100))
+    assert _sells(b.sim) == []
+    assert "expired" in said(b)[-1]
+
+
+def test_old_resume_does_not_restart_trading_but_an_old_pause_counts(bot, monkeypatch):
+    b = bot()
+    deliver(b, monkeypatch, ("/pause", 7200), ("/resume", 7100))
+    assert b.rm.global_risk.is_manual_paused()
+    assert "not carried out" in said(b)[-1]
+
+
 def test_pause_is_never_rate_limited(bot):
     b = bot()
     for _ in range(12):
