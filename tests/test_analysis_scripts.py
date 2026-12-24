@@ -138,3 +138,15 @@ def test_signal_monitor_shows_the_engine_decision(config, monkeypatch, capsys):
     assert f"Signal: {expected['signal']} " in out
     assert expected["reason"] in out
     assert set(asked) == {(strategy.ticker, strategy.timeframe)}
+
+
+def test_every_shipped_config_loads():
+    paths = sorted((ROOT / "configs").rglob("*.json"))
+    assert paths
+    broken = []
+    for path in paths:
+        try:
+            load_strategy(str(path))
+        except Exception as e:
+            broken.append(f"{path.name}: {type(e).__name__}")
+    assert broken == []
