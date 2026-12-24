@@ -8,7 +8,7 @@ import os
 import pandas as pd
 import pytest
 from datetime import datetime, date, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from alphalive.execution.risk_manager import RiskManager, GlobalRiskManager
@@ -669,6 +669,86 @@ def test_restart_keeps_the_counters_of_the_day(
         )
         saved = BotState(str(tmp_path / "state.json")).state["risk_counters"]["AAPL"]
         assert saved["date"] == tomorrow.date().isoformat()
+
+
+def _loss(**extra):
+    return {
+        "ticker": "AAPL",
+        "realized_pnl": -10.0,
+        "round_trip_closed": True,
+        "round_trip_pnl": -10.0,
+        **extra,
+    }
+
+
+def _worn(risk_manager, day):
+    """Counters at the end of a bad day."""
+    risk_manager.last_reset_date = day
+    risk_manager.daily_pnl = -900.0
+    risk_manager.daily_trades = [{"ticker": "AAPL", "pnl": -900.0}]
+    risk_manager.trades_today = 9
+    risk_manager.consecutive_losses = 3
+    risk_manager.trading_paused_by_circuit_breaker = True
+    risk_manager._trade_limit_alerted = True
+    risk_manager._daily_loss_alerted = True
+
+
+@pytest.mark.parametrize("already_saved", [True, False])
+def test_first_fill_of_a_new_day_starts_new_counters(risk_manager, already_saved):
+    """The state books the fill and counts it; without it the manager counts."""
+    today = datetime.now(ET).date()
+    _worn(risk_manager, today - timedelta(days=1))
+    risk_manager.notifier = Mock()
+    row = {"ticker": "AAPL", "pnl": -10.0}
+    counters = {
+        "date": today.isoformat(),
+        "trades_today": 0,
+        "daily_pnl": -10.0,
+        "daily_trades": [row],
+        "fill_history_complete": True,
+        "consecutive_losses": 1,
+        "circuit_breaker": False,
+    }
+    risk_manager.record_fill_result(
+        _loss(**({"risk_counters": counters} if already_saved else {}))
+    )
+    assert risk_manager.last_reset_date == today
+    assert risk_manager.daily_pnl == -10.0
+    assert [r["pnl"] for r in risk_manager.daily_trades] == [-10.0]
+    assert risk_manager.trades_today == 0
+    assert risk_manager.consecutive_losses == 1
+    assert risk_manager.trading_paused_by_circuit_breaker is False
+    assert risk_manager._trade_limit_alerted is False
+    assert risk_manager._daily_loss_alerted is False
+    risk_manager.notifier.send_alert.assert_not_called()
+
+
+def test_breaker_of_a_new_day_is_reported_although_yesterday_had_one(risk_manager):
+    today = datetime.now(ET).date()
+    _worn(risk_manager, today - timedelta(days=1))
+    risk_manager.notifier = Mock()
+    counters = {
+        "date": today.isoformat(),
+        "trades_today": 2,
+        "daily_pnl": -30.0,
+        "daily_trades": [],
+        "fill_history_complete": False,
+        "consecutive_losses": 3,
+        "circuit_breaker": True,
+    }
+    risk_manager.record_fill_result(_loss(risk_counters=counters))
+    assert risk_manager.trades_today == 2
+    assert risk_manager.fill_history_complete is False
+    risk_manager.notifier.send_alert.assert_called_once()
+
+
+def test_breaker_is_reported_once(risk_manager):
+    risk_manager.notifier = Mock()
+    sent = []
+    for _ in range(5):
+        risk_manager.record_fill_result(_loss())
+        sent.append(risk_manager.notifier.send_alert.call_count)
+    assert sent == [0, 0, 1, 1, 1]
 
 
 def test_position_size_at_its_limits(risk_manager):
