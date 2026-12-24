@@ -3,7 +3,7 @@
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
 - **Status:** running (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
-- **Next:** judge the ninth review (changes `5a514ea` to `4741288`) and the tenth (`5fb5a1c`, `5bc132b`), judge the mutation run of `order_manager.py` from line 1128, and at about 11:25 UTC start the final suites and the report.
+- **Next:** reviews nine and ten are done and their fixes are in. Judge the intraday runs on the last version, then the final suites and the report (11:25 UTC).
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -130,7 +130,7 @@ AlphaLive, after the third review and section B:
 98. **Three smaller gaps in the time held** (low). A split forgot that the strategy had sold and bought again, the minimum hold of `greenblatt_weekly` counted from the first entry, and a missed exit during a stop's sale was forgotten. Tests: `test_split_does_not_forget_that_the_strategy_bought_again`, `test_minimum_hold_counts_from_the_new_entry`, `test_missed_exit_during_the_sale_by_a_stop_is_remembered`. `b0803b6`, `e02b7d5`.
 99. **A position without a strategy could not be closed properly** (medium). After `/close_all` had sold it, the ledger kept it and its order for ever, and every start asked to sell it again. Such orders are now followed up. Test: `test_sale_of_a_position_without_a_strategy_is_followed_up`. `4741288`.
 100. **A restart at the open left the whole bot off until 10:00** (high, money). This concerns any bot with an hourly or 15-minute strategy. The night counted as delay, so until the first bar of the day had ended every start stopped with "Startup failed: stale data", and no stop of any position was watched. Six strategies, one crash at 09:31 a day: 37 refused starts in four days, now 0. Only trading time counts now, with the early closes of the exchange. Test: `test_last_bar_of_the_session_before_is_current_at_the_open`. `5fb5a1c`
-101. **Signals on the last bar of the day were lost** (high, money, same cause). At 09:30 the 15-minute check refused yesterday's last bar, and the hourly check did not run at all. An exit came one bar late, a buy never, and every 15-minute strategy sent four false alerts each morning (160 in ten days). Test: `test_last_bar_of_the_day_is_decided_on_at_the_next_open`. `5fb5a1c`
+101. **Signals on the last bar of the day were lost** (high, money, same cause). At 09:30 the 15-minute check refused yesterday's last bar, and the hourly check did not run at all. An exit came one bar late, a buy never, and every 15-minute strategy sent four false alerts each morning (160 in ten days). These bars are now judged at 09:35. Test: `test_last_bar_of_the_day_is_decided_on_at_the_next_open`. `5fb5a1c`, `3acaca6`
 102. **One stock without new prices kept the bot from starting** (high, money). A trading halt of one stock during a restart left all other positions without their stops. With an open position the bot now starts and says so; that stock still gets no signal check until its data is current. Without positions it still refuses. Test: `test_stale_data_of_one_stock_does_not_leave_positions_without_stops`. `5fb5a1c`
 103. **After a restart in the middle of a bar the finished bar waited for the next one** (medium). An exit came up to an hour late and a buy was lost. Test: `test_restart_in_the_middle_of_a_bar_checks_only_what_is_new`. `5fb5a1c`
 104. **A bar could be decided on twice** (medium). If the newest bar never came, the one before it was used again although its signal had been carried out, so a stopped position could be bought back. Test: `test_bar_that_was_judged_before_is_not_judged_again`. `5fb5a1c`
@@ -140,6 +140,13 @@ AlphaLive, after the third review and section B:
 
 **Mistakes made tonight and undone:** (1) A test of the AlphaLab API overwrote your notification settings (`alphalab/backend/configs/app_settings.json`), and the file went out with `e0815b5`. `5fd9472` restores it exactly. No secret was involved. (2) From 07:08 to 07:29 UTC `/dev/null` of the test machine was an ordinary file, because I named it as the output of a tool that replaces its output file. Git then failed now and then, which showed up as one failing test. It is a device again, the three repositories are intact, and the affected tests pass. Only the test machine was concerned.
 106. **Another answer at the AlphaSignal address kept the bot from starting** (high, money). While AlphaSignal is not deployed, its host answers with a 404 page. The bot took that for a wrong address and ended at every start, so open positions had no stops. With an open position it now starts, sends an alert and blocks every entry; without positions it still refuses to start. Test: `test_wrong_alphasignal_answer_does_not_leave_positions_without_stops`. `95fe229`
+107. **Selling a ticker without a strategy replaced the risk counters of another one** (high, money, caused tonight by `4741288`). `/close_all` of such a position was booked over the first strategy: its daily loss of $50 became a gain of $5 and it could buy again, or the other way round. Test: `test_sale_without_a_strategy_leaves_the_counters_of_the_first_one`. `48eca6d`
+108. **A damaged time in the state file switched off every stop** (high, very unlikely, caused tonight by `5fb5a1c`). An unreadable "last judged bar" raised on every pass of the main loop, before the stops were checked. Test: `test_damaged_time_of_the_last_bar_does_not_stop_the_checks`. `05af839`
+109. **Intraday buys at 09:30 were sized on yesterday's price, and a restart after the open judged yesterday's last bar twice** (medium, money, caused tonight by `5fb5a1c`). A stock that opened 30% higher gave a position of 13% with a limit of 10%; without a cooldown a stopped position was bought back. The first check of the day is now at 09:35, as for daily strategies, and an intraday bar is judged once. Tests: `test_last_bar_of_the_day_is_decided_on_at_the_next_open`, `test_restart_after_the_open_does_not_judge_the_last_bar_again`. `3acaca6`
+110. **A failed check could sell a position that should be kept** (medium, money, caused tonight by `b0803b6`). It had already moved the start of the time held, and the next attempt then missed the strategy's own exit and new entry (`greenblatt_weekly`). Test: `test_failed_attempt_does_not_move_the_start_of_the_time_held`. `c908cf5`
+111. **A 15-minute strategy could stop deciding for good** (medium, caused tonight by `e02b7d5`). With missed bars that cannot be judged, each new bar began a new count and the last attempt, which leaves them out, never came. Test: `test_last_attempt_for_a_bar_is_the_last_before_the_next_one`. `1451942`
+112. **A dry run used up the exits of the live bot** (medium). After one day with `DRY_RUN=true` on the same state file, the live bot kept a position the strategy had sold that day. Test: `test_dry_run_leaves_the_missed_bars_for_the_live_bot`. `b6f2d79`
+113. **An old refused sell went out after the strategy had bought again** (low). Test: `test_kept_position_has_no_sell_waiting_any_more`. `56d3305`
 
 ## Checked, no bug found
 
@@ -185,6 +192,9 @@ AlphaLive, after the third review and section B:
 - **Documentation and scripts** (section I). Every path, setting and address named in the documents of the three repositories was looked up in the code; every script starts. `verify_ecosystem.py quick`: all 7 parts pass.
 - **Clean installs** (section I). Each service installs with its own requirements only, on the Python version of its Dockerfile, and every module can be imported.
 - **Secrets in logs** (section I). Telegram, Alpaca and AlphaSignal clients made to fail in seven ways at DEBUG level: no token or key in the log.
+- **Ninth and tenth independent reviews**, of the changes since the eighth and of the intraday start. 113 runs of orders, partial fills, lost answers, `/close_all` in a second thread and restarts, and 6,000 random moments between 2018 and 2028 for the age of the data: no double order, no short position, no lost exit. Their findings are items 107 to 113; what was left is under known limits.
+- **Mutation testing of `order_manager.py`**, about 290 of 422 deliberate errors. The gaps that matter have tests now: late answers, a pause that cancels sells, a lost order that holds back a close, drift beside a failed lookup. The code itself was right.
+- **Daily strategies with AlphaSignal and 67 hard kills**, 25 days, on tonight's version: ledger equal to the broker, no open order left. The trades that differ from AlphaLab were blocked by the sentiment gate, or AlphaLab was waiting after a stop-loss from before the start.
 
 ## Needs Bernardo
 
@@ -223,6 +233,13 @@ AlphaLive, after the third review and section B:
 
 - Class shares (BRK.B) do not work end to end: Yahoo writes `BRK-B`, Alpaca `BRK.B`, and AlphaSignal accepts one to five letters only. No current config uses one.
 - Refused SELL orders count towards `max_trades_per_day`. This is on the cautious side, because sells are never blocked by that limit.
+- If a missed bar cannot be judged in any attempt of the day (time-outs), an exit found on another missed bar is lost as well. An alert asks you to check the position.
+- Bars missed while the bot was off are judged without the entry cooldown: a position can be kept where the backtest would have waited.
+- An hourly strategy buys at 09:35 on the last bar in the feed. If the feed contains pre-market bars, that is one of them.
+- The alert about more than 500 missed bars is repeated with each attempt of a failing morning, up to five times.
+- If Alpaca cannot be reached when the bot starts, it ends and is restarted until it can. No Telegram message says so.
+- The realised loss of a ticker without a strategy does not count towards the daily loss limits.
+- AlphaLab refuses a backtest if the price table contains a row of zeros, although it would drop the row.
 
 ## Not verified
 
