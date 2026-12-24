@@ -2,26 +2,26 @@
 
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
-- **Status:** running (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
-- **Next:** reviews nine and ten are done and their fixes are in. Judge the intraday runs on the last version, then the final suites and the report (11:25 UTC).
+- **Status:** finished (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
+- **Next:** nothing is half done. To go on: compare a week on the paper account with AlphaLab, decide the points under "Needs Bernardo", finish the mutation run of `order_manager.py` from line 1,328.
 
 ## Final report
 
 **Is it safe on a paper account? Yes for the daily and weekly strategies, from this branch.** `main` still has the faults listed below. In the last full runs against the local simulator, with hard kills and outages, there was no double order, no short position and no lasting difference between the bot's books and the broker's. Not yet for real money, for three reasons:
 
 - Nothing has run against Alpaca itself, only against the simulator. The paper account is the test that is missing.
-- Every independent review still found faults, up to the last hours. Some were in fixes made the same night (items 50, 51, 58, 74, 84, 93 and 107 to 111). They are fixed, but rare ones are probably left.
+- Every independent review still found faults, up to the last hours. Some were in fixes made the same night (items 50, 51, 58, 74, 84, 93, 107 to 111 and 114). They are fixed, but rare ones are probably left. The last two fixes (114 and 115) were checked with the reviewer's own examples and new tests, not by another review.
 - The hourly and 15-minute configs need one check first: whether Alpaca's bars contain pre-market trades (see "Not verified").
 
 ### Fixed, by money and risk
 
 1. **Double or unrecorded orders** when Alpaca's answer was lost, late or misleading, or two parts of the bot acted at once: 1, 6, 7, 15, 33, 48.
 2. **Stops that were not watched**: one odd or unpriced holding, a restart at the open, one stock without prices, or AlphaSignal being offline switched them off, mostly for every position at once: 10, 35, 57, 83, 100, 102, 106.
-3. **Exits that never happened** after one failed request, a day offline or an entry still open: 9, 16, 34, 72, 73, 94, 95, 96, 101.
+3. **Exits that never happened** after one failed request, a day offline or an entry still open: 9, 16, 34, 72, 73, 94, 95, 96, 101, 114.
 4. **Wrong entries**: buying back too early after a restart, deciding on an old bar, and the bear market filter, which did nothing in five strategies: 8, 47, 56, 104.
 5. **Live orders labelled PAPER**, if the live address or `ALPACA_PAPER=false` was set without `--live`: 2.
 6. **Telegram control**: `/close_all` left a buy open, hours-old commands were carried out after a restart, `/pause` could be refused: 40, 41, 43, 59.
-7. **State and accounting**: loss of the state file in a power cut, daily loss counters, splits, a broken price: 88, 91, 92, 112.
+7. **State and accounting**: loss of the state file in a power cut, daily loss counters, splits, a broken price: 74, 88, 91, 92, 107, 115.
 8. **AlphaSignal** missed every filing published after its start, and could hang: 64, 65, 85.
 9. **AlphaLab and the screens**: unchecked parameters, settings that never trade, the price cache, wrong labels: 19, 20, 46, 62, 63, 68.
 
@@ -35,10 +35,10 @@ Eight, under "Needs Bernardo". Most important: the daily loss limit ignores open
 |---|---|---|
 | AlphaLab backend | 824 | 993 passed |
 | AlphaLab frontend | 100 | 103 passed; lint, typecheck and build pass |
-| AlphaLive | 1247 | @LIVE@ |
+| AlphaLive | 1247 | 1760 passed |
 | AlphaSignal | 500 | 530 passed |
 
-No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. @COMMITS@
+No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. The three branches have 143 new commits (AlphaLab 23, AlphaLive 111, AlphaSignal 9). Author and committer of every one is Bernardo Guterres.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -182,6 +182,8 @@ AlphaLive, after the third review and section B:
 111. **A 15-minute strategy could stop deciding for good** (medium, caused tonight by `e02b7d5`). With missed bars that cannot be judged, each new bar began a new count and the last attempt, which leaves them out, never came. Test: `test_last_attempt_for_a_bar_is_the_last_before_the_next_one`. `1451942`
 112. **A dry run used up the exits of the live bot** (medium). After one day with `DRY_RUN=true` on the same state file, the live bot kept a position the strategy had sold that day. Test: `test_dry_run_leaves_the_missed_bars_for_the_live_bot`. `b6f2d79`
 113. **An old refused sell went out after the strategy had bought again** (low). Test: `test_kept_position_has_no_sell_waiting_any_more`. `56d3305`
+114. **An intraday exit was given up after one failed request** (medium, money, partly caused tonight by `1451942`). This happened after a restart in the last two minutes before the next bar, and after waiting for a late price bar, because the waits counted as failed attempts. The very first check of an intraday strategy also skipped yesterday's last bar. Tests: `test_first_attempt_just_before_the_next_bar_keeps_a_missed_exit`, `test_waiting_for_a_late_bar_does_not_use_up_the_attempts`, `test_very_first_intraday_check_uses_the_last_bar_of_yesterday`. `040e741`
+115. **Losses of a ticker without a strategy did not count towards the portfolio's daily loss limit** (medium). Test: `test_loss_without_a_strategy_counts_towards_the_portfolio_limit`. `3691590`
 
 ## Checked, no bug found
 
@@ -227,9 +229,10 @@ AlphaLive, after the third review and section B:
 - **Documentation and scripts** (section I). Every path, setting and address named in the documents of the three repositories was looked up in the code; every script starts. `verify_ecosystem.py quick`: all 7 parts pass.
 - **Clean installs** (section I). Each service installs with its own requirements only, on the Python version of its Dockerfile, and every module can be imported.
 - **Secrets in logs** (section I). Telegram, Alpaca and AlphaSignal clients made to fail in seven ways at DEBUG level: no token or key in the log.
-- **Ninth and tenth independent reviews**, of the changes since the eighth and of the intraday start. 113 runs of orders, partial fills, lost answers, `/close_all` in a second thread and restarts, and 6,000 random moments between 2018 and 2028 for the age of the data: no double order, no short position, no lost exit. Their findings are items 107 to 113; what was left is under known limits.
-- **Mutation testing of `order_manager.py`**, about 290 of 422 deliberate errors. The gaps that matter have tests now: late answers, a pause that cancels sells, a lost order that holds back a close, drift beside a failed lookup. The code itself was right.
+- **Ninth, tenth and eleventh independent reviews**, of the changes since the eighth, the intraday start and the last fixes. 113 runs of orders, partial fills, lost answers, `/close_all` in a second thread and restarts, and 6,000 random moments between 2018 and 2028 for the age of the data: no double order, no short position, no lost exit. Restarts in every minute from 09:30 to 11:04 gave one decision each. Their findings are items 107 to 115; what was left is under known limits.
+- **Mutation testing of `order_manager.py`**, lines 1 to 1,327 of about 2,460; the rest was not reached. The gaps that matter have tests now: late answers, a pause that cancels sells, a lost order that holds back a close, drift beside a failed lookup, the time an order has been missing. The code itself was right.
 - **Daily strategies with AlphaSignal and 67 hard kills**, 25 days, on tonight's version: ledger equal to the broker, no open order left. The trades that differ from AlphaLab were blocked by the sentiment gate, or AlphaLab was waiting after a stop-loss from before the start.
+- **Hourly and 15-minute strategies on the final version** (`040e741`). Five calm days: 46 of 47 trades equal, the other a position AlphaLab held from before. Four days with outages: all 36 equal, plus one trade AlphaLab did not take because it was still waiting after a stop-loss. Four days with 27 hard kills and AlphaSignal: no violation, ledger equal to the broker.
 
 ## Needs Bernardo
 
@@ -273,7 +276,9 @@ AlphaLive, after the third review and section B:
 - An hourly strategy buys at 09:35 on the last bar in the feed. If the feed contains pre-market bars, that is one of them.
 - The alert about more than 500 missed bars is repeated with each attempt of a failing morning, up to five times.
 - If Alpaca cannot be reached when the bot starts, it ends and is restarted until it can. No Telegram message says so.
-- The realised loss of a ticker without a strategy does not count towards the daily loss limits.
+- A dry run marks the day or week as done. If the bot goes live later in the same week, a weekly strategy acts on that week's exit a week late, and a daily one a day late.
+- A refused sell that still waits is sent even if the strategy bought again on a bar that was missed and is not the newest one.
+- A state file that is valid JSON but holds a field of the wrong type, for example after editing it by hand, is not repaired.
 - AlphaLab refuses a backtest if the price table contains a row of zeros, although it would drop the row.
 
 ## Not verified
