@@ -308,6 +308,14 @@ class SignalEngine:
             exit_ts = exit_ts.tz_convert(idx.tz)
         return int((idx > exit_ts).sum())
 
+    def copy_with_state(self, state: Optional[Dict[str, Any]]) -> "SignalEngine":
+        """A separate engine with the same setup and the given state, for when
+        a timed-out call may still be running on this one."""
+        engine = SignalEngine(self.config)
+        engine.min_hold_checker = self.min_hold_checker
+        engine.restore_state(state)
+        return engine
+
     def restore_state(self, state: Optional[Dict[str, Any]]) -> None:
         """Restore fields captured by get_state(). None/missing keys keep defaults."""
         if not state:

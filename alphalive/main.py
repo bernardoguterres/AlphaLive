@@ -15,7 +15,7 @@ import sys
 import signal
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from alphalive.config import (
@@ -57,6 +57,10 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 
 # Timeframe-aware signal check intervals
+# Seconds to wait before repeating a signal check that failed. A 1Day/1Week
+# check that keeps failing gets five attempts between 09:35 and 09:59.
+CHECK_RETRY_DELAYS = (120, 240, 480, 480)
+
 TIMEFRAME_CHECK_INTERVALS = {
     "1Day": None,  # Handled by morning_check_done flag
     "1Hour": 60,  # Check every 60 minutes
@@ -793,6 +797,37 @@ def _mark_periodic_check_attempted(
         bot_state.end_weekly_eval(strat_cfg.ticker, _iso_week_key(now_et))
 
 
+def _schedule_check_retry(strat_cfg, now_et: datetime, last_signal_check_map: dict):
+    """Plan another attempt at a check that reached no result. Returns when it
+    is due, or None when this was the last one for now. Kept in
+    last_signal_check_map, which is cleared every day."""
+    key = ("retry", strat_cfg.ticker)
+    failures = last_signal_check_map.get(key, (0, None))[0]
+    due = None
+    if failures < len(CHECK_RETRY_DELAYS):
+        due = now_et + timedelta(seconds=CHECK_RETRY_DELAYS[failures])
+        if strat_cfg.timeframe in ("1Day", "1Week") and due.hour != 9:
+            due = None  # past the 09:35-09:59 window
+    last_signal_check_map[key] = (failures + 1, due)
+    return due
+
+
+def _check_retry_due(strat_cfg, now_et: datetime, last_signal_check_map: dict) -> bool:
+    due = last_signal_check_map.get(("retry", strat_cfg.ticker), (0, None))[1]
+    return due is not None and now_et >= due
+
+
+def _exit_still_needed(ticker: str, bot_state) -> bool:
+    """True while the ledger holds the ticker and no sell or close is working."""
+    ledger = bot_state.get_open_positions()
+    intents = bot_state.list_open_intents()
+    if not isinstance(ledger, dict) or not isinstance(intents, list):
+        return False
+    return ticker in ledger and not any(
+        i["ticker"] == ticker and i["side"] != "BUY" for i in intents
+    )
+
+
 def _check_signal_for_strategy(
     strat_cfg,
     now_et: datetime,
@@ -808,10 +843,11 @@ def _check_signal_for_strategy(
     bot_state,
 ) -> None:
     """Run the signal check for one strategy. Mutates morning_checks_done and last_signal_check_map."""
+    retry_due = _check_retry_due(strat_cfg, now_et, last_signal_check_map)
     if strat_cfg.timeframe in ("1Day", "1Week"):
         if not (now_et.hour == 9 and now_et.minute >= 35):
             return
-        if strat_cfg.ticker in morning_checks_done:
+        if strat_cfg.ticker in morning_checks_done and not retry_due:
             return
         if strat_cfg.timeframe == "1Day":
             if bot_state.get_daily_eval_date(strat_cfg.ticker) == now_et.strftime(
@@ -836,7 +872,7 @@ def _check_signal_for_strategy(
                 morning_checks_done.add(strat_cfg.ticker)
                 return
     else:
-        if not should_run_signal_check(
+        if not retry_due and not should_run_signal_check(
             strat_cfg.timeframe,
             last_signal_check_map.get(strat_cfg.ticker, 0),
         ):
@@ -846,18 +882,47 @@ def _check_signal_for_strategy(
     logger.info(f"SIGNAL CHECK: {strat_cfg.strategy.name}/{strat_cfg.ticker}")
     logger.info("=" * 80)
 
-    def finish_incomplete_check() -> None:
+    pre_check_state = None  # engine state before this check touched it
+    buy_attempted = False
+
+    def finish_incomplete_check(retry: bool = True, abandoned: bool = False):
+        """End a check that reached no result. Returns when the next attempt
+        is due, or None if there is none for now. `abandoned` means a
+        timed-out worker may still be changing the engine."""
         _mark_periodic_check_attempted(
             strat_cfg, now_et, morning_checks_done, bot_state
         )
+        next_attempt = None
+        if retry:
+            next_attempt = _schedule_check_retry(
+                strat_cfg, now_et, last_signal_check_map
+            )
+            if next_attempt is not None:
+                logger.info(
+                    f"{strat_cfg.ticker}: check will be repeated at "
+                    f"{next_attempt:%H:%M:%S} ET"
+                )
+        else:
+            last_signal_check_map.pop(("retry", strat_cfg.ticker), None)
         try:
+            if pre_check_state is not None:
+                # The signal was not acted on. Forget it (cooldown counters
+                # included) so that the next attempt can give it again.
+                current = signal_engine_map[strat_cfg.ticker]
+                if abandoned:
+                    signal_engine_map[strat_cfg.ticker] = current.copy_with_state(
+                        pre_check_state
+                    )
+                else:
+                    current.restore_state(pre_check_state)
             _sync_engines_with_ledger(
                 {strat_cfg.ticker: signal_engine_map[strat_cfg.ticker]},
                 bot_state,
                 save=False,
             )
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Could not reset the engine for {strat_cfg.ticker}: {e}")
+        return next_attempt
 
     try:
         df = market_data.get_latest_bars(
@@ -903,6 +968,7 @@ def _check_signal_for_strategy(
         # possible in pure Python), but it no longer blocks the caller.
         executor = ThreadPoolExecutor(max_workers=1)
         engine = signal_engine_map[strat_cfg.ticker]
+        pre_check_state = engine.get_state()
 
         def generate_with_timeout(bars, **kwargs):
             return executor.submit(engine.generate_signal, bars, **kwargs).result(
@@ -924,9 +990,7 @@ def _check_signal_for_strategy(
             )
             # A timeout means we never reached a decision - do not mark the
             # week/day complete, so a later retry is still possible.
-            _mark_periodic_check_attempted(
-                strat_cfg, now_et, morning_checks_done, bot_state
-            )
+            finish_incomplete_check(abandoned=True)
             return
         finally:
             executor.shutdown(wait=False)
@@ -1064,6 +1128,7 @@ def _check_signal_for_strategy(
                             else None
                         )
                         price = float(mark) if mark else float(df["close"].iloc[-1])
+                    buy_attempted = signal_result["signal"] == "BUY"
                     result = order_manager_map[strat_cfg.ticker].execute_signal(
                         ticker=strat_cfg.ticker,
                         signal=signal_result,
@@ -1108,9 +1173,27 @@ def _check_signal_for_strategy(
                     )
                 else:
                     logger.error(f"Trade error: {result['reason']}")
-                    if result.get("retryable_before_submission"):
-                        finish_incomplete_check()
-                        return
+
+                # Many exits signal on one bar only. Marking the check done
+                # while the position is still held would drop the exit.
+                is_sell = signal_result["signal"] == "SELL"
+                exit_not_sent = (
+                    is_sell
+                    and result.get("order_status") != "dry_run"
+                    and not result.get("nothing_held")
+                    and _exit_still_needed(strat_cfg.ticker, bot_state)
+                )
+                if exit_not_sent or result.get("retryable_before_submission"):
+                    if finish_incomplete_check() is None and is_sell:
+                        msg = (
+                            f"{strat_cfg.ticker}: the strategy wants to sell but no "
+                            f"sell order could be placed. The position is still open "
+                            f"and this will not be tried again until the next "
+                            f"scheduled check. Reason: {result.get('reason')}"
+                        )
+                        logger.critical(msg)
+                        notifier.send_error_alert(f"⛔ {msg}")
+                    return
 
     except DataStaleError as e:
         # A data-fetch/staleness failure is not a completed evaluation -
@@ -1129,7 +1212,8 @@ def _check_signal_for_strategy(
         notifier.send_error_alert(
             f"Signal check failed: {strat_cfg.strategy.name}/{strat_cfg.ticker}"
         )
-        finish_incomplete_check()
+        # Once a BUY has been handed over its outcome is not known here.
+        finish_incomplete_check(retry=not buy_attempted)
         return
 
     # Persist engine state (stateful strategies must survive restarts).
@@ -1152,6 +1236,7 @@ def _check_signal_for_strategy(
         strat_cfg, now_et, morning_checks_done, bot_state, notifier
     )
     last_signal_check_map[strat_cfg.ticker] = time.time()
+    last_signal_check_map.pop(("retry", strat_cfg.ticker), None)
 
 
 def _run_exit_checks(

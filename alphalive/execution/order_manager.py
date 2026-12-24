@@ -214,7 +214,8 @@ class OrderManager:
             {
                 "status": "success" | "blocked" | "error",
                 "reason": "...",
-                "retryable_before_submission": True (if equity refresh failed),
+                "retryable_before_submission": True (nothing was sent),
+                "nothing_held": True (SELL with no broker position),
                 "order_id": "..." (if success),
                 "filled_qty": int,
                 "filled_price": float,
@@ -356,7 +357,11 @@ class OrderManager:
             position = self.broker.get_position(ticker)
         except Exception as e:
             logger.error(f"Could not fetch position for {signal_action} {ticker}: {e}")
-            return {"status": "error", "reason": f"Position lookup failed: {e}"}
+            return {
+                "status": "error",
+                "reason": f"Position lookup failed: {e}",
+                "retryable_before_submission": True,
+            }
         held_qty = float(position.qty) if position is not None else 0.0
 
         if signal_action == "SELL":
@@ -368,6 +373,7 @@ class OrderManager:
                 return {
                     "status": "blocked",
                     "reason": "SELL signal with no open position",
+                    "nothing_held": True,
                 }
             qty = held_qty
         else:

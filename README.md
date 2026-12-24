@@ -75,7 +75,7 @@ AlphaLive is a continuously running process, polling roughly every 30 seconds du
 
 ## Execution Lifecycle and Reliability
 
-Each loop iteration checks the market and the dashboard's pause file, then runs whichever strategy checks are due: `1Day`/`1Week` after ~09:35 ET (a per-ticker "checked today" date, persisted so a restart does not re-evaluate), `1Hour` hourly, `15Min` every 15 minutes, and exits every 5 minutes. The loop never exits on an unhandled error; a catch-all sleeps 60 seconds and continues.
+Each loop iteration checks the market and the dashboard's pause file, then runs whichever strategy checks are due: `1Day`/`1Week` after ~09:35 ET (a per-ticker "checked today" date, persisted so a restart does not re-evaluate), `1Hour` hourly, `15Min` every 15 minutes, and exits every 5 minutes. A signal check that fails before a result (data, account or position request, timeout), or a SELL that could not be placed while the position is still held, is repeated after 2, 4, 8 and 8 minutes; a `1Day`/`1Week` check only until 09:59 ET. A BUY that was already handed to the broker is never repeated this way. The loop never exits on an unhandled error; a catch-all sleeps 60 seconds and continues.
 
 **Risk checks run in a fixed order:** kill switch (`TRADING_PAUSED` / Telegram `/pause`), trade-frequency limit, API budget, degraded-mode status, daily loss limit, consecutive-loss breaker, position caps, cooldown. Every check gates entries only: a SELL is never blocked by a risk check (including the global daily-loss halt), sizes only from held broker quantity, and are blocked with no open position, so AlphaLive never shorts.
 
