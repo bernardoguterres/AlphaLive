@@ -2254,3 +2254,22 @@ def test_daily_loss_limits_alert_once(sim, tmp_path):
     assert "Daily loss limit" in strategy_notifier.send_alert.call_args[0][0]
     global_notifier.send_alert.assert_called_once()
     assert "GLOBAL daily loss" in global_notifier.send_alert.call_args[0][0]
+
+
+@pytest.mark.parametrize("field,value", [("exchange", "NEWEX"), ("avg_entry_price", None)])
+def test_holding_the_sdk_cannot_parse_does_not_disable_other_stops(
+    sim, tmp_path, monkeypatch, field, value
+):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    sim.state.positions["ZZZZ"] = {"qty": 5.0, "avg": 10.0}
+    real = sim.state.position_json
+    monkeypatch.setattr(
+        sim.state,
+        "position_json",
+        lambda s: {**real(s), **({field: value} if s == "ZZZZ" else {})},
+    )
+    held = {p.symbol: p for p in om.broker.get_all_positions()}
+    assert held["ZZZZ"].qty == 5.0 and held["ZZZZ"].avg_entry_price == 10.0
+    assert om.broker.get_position("ZZZZ") == held["ZZZZ"]
+    _exit_check(om, rm, state, market_data)
+    assert [o["symbol"] for o in _sells(sim)] == ["AAPL"]

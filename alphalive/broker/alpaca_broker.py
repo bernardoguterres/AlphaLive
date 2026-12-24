@@ -9,9 +9,11 @@ error handling and retry logic.
 import logging
 import os
 from datetime import datetime
+from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
 
 import requests
+from pydantic import ValidationError
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
 from alpaca.trading.enums import OrderSide, TimeInForce
@@ -205,8 +207,15 @@ class AlpacaBroker(BaseBroker):
             logger.debug(f"No position found for {symbol}")
             return None
 
+        def read(symbol):
+            try:
+                return self.trading_client.get_open_position(symbol)
+            except ValidationError as e:
+                logger.warning(f"Reading the {symbol} position without the SDK: {e}")
+                return SimpleNamespace(**self.trading_client.get(f"/positions/{symbol}"))
+
         position = self._execute(
-            self.trading_client.get_open_position,
+            read,
             symbol,
             on_404=_on_404,
             error_context="Failed to get position",
@@ -220,8 +229,19 @@ class AlpacaBroker(BaseBroker):
         """Get all open positions."""
         self._ensure_connected()
 
+        def read():
+            try:
+                return self.trading_client.get_all_positions()
+            except ValidationError as e:
+                # One holding the SDK cannot parse (an exchange it does not know)
+                # fails the whole list, and with it every stop-loss.
+                logger.warning(f"Reading positions without the SDK: {e}")
+                return [
+                    SimpleNamespace(**p) for p in self.trading_client.get("/positions")
+                ]
+
         try:
-            positions = self._retry_with_backoff(self.trading_client.get_all_positions)
+            positions = self._retry_with_backoff(read)
 
             return [self._convert_position(p) for p in positions]
 
@@ -827,12 +847,15 @@ class AlpacaBroker(BaseBroker):
         def number(value):
             return None if value is None else float(value)
 
+        average = number(alpaca_position.avg_entry_price)
+        if average is None:
+            average = float(alpaca_position.cost_basis) / float(alpaca_position.qty)
         plpc = number(alpaca_position.unrealized_plpc)
         return Position(
             symbol=alpaca_position.symbol,
             qty=float(alpaca_position.qty),
             side="long" if float(alpaca_position.qty) > 0 else "short",
-            avg_entry_price=float(alpaca_position.avg_entry_price),
+            avg_entry_price=average,
             current_price=number(alpaca_position.current_price),
             unrealized_pl=number(alpaca_position.unrealized_pl),
             unrealized_plpc=None if plpc is None else plpc * 100,  # percentage
