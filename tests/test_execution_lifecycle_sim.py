@@ -18,7 +18,7 @@ import textwrap
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -2808,6 +2808,44 @@ def test_drift_halts_when_the_position_has_no_entry_price(sim, tmp_path, monkeyp
     )
     assert app_config.trading_paused is True
     assert os.environ["TRADING_PAUSED"] == "true"
+
+
+@pytest.mark.parametrize(
+    "age_minutes, order_filled, halted",
+    [(0, True, False), (45, True, True), (0, None, True)],
+)
+def test_failed_order_lookup_is_no_position_drift(
+    sim, tmp_path, monkeypatch, age_minutes, order_filled, halted
+):
+    """The last failed request of an outage was the lookup of a sell, the next
+    one read the positions. The sale just made looked like drift and paused all
+    entries until somebody changed a setting by hand."""
+    om, rm, state, market_data = _held(sim, tmp_path)
+    monkeypatch.setenv("TRADING_PAUSED", "false")
+    if order_filled:
+        om.close_position("AAPL", reason="test")
+        (intent,) = state.list_open_intents()
+        ctl(sim, "fill", client_order_id=intent["client_order_id"], qty=100, price=100.0)
+        created = datetime.now(main.ET) - timedelta(minutes=age_minutes)
+        state.update_submission_intent(
+            intent["intent_id"], created_at=created.isoformat()
+        )
+    else:  # nothing explains why the position is gone
+        sim.state.positions.clear()
+    lookup = om.broker.get_order_by_client_id
+    monkeypatch.setattr(
+        om.broker, "get_order_by_client_id", Mock(side_effect=RuntimeError("503"))
+    )
+    app_config = Mock(trading_paused=False)
+    args = (om.broker, {"AAPL": om}, app_config, Mock(), state)
+    main._run_position_reconciliation(*args)
+    assert app_config.trading_paused is halted
+    if halted:
+        return
+    monkeypatch.setattr(om.broker, "get_order_by_client_id", lookup)
+    main._run_position_reconciliation(*args)
+    assert app_config.trading_paused is False
+    assert state.get_open_positions() == {} and state.list_open_intents() == []
 
 
 def _telegram(om, rm):

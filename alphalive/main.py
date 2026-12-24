@@ -2091,7 +2091,7 @@ def _sync_orders(order_manager_map: dict, bot_state) -> list:
     results = []
     for ticker, om, args in work:
         try:
-            results.append((ticker, om.sync_open_intents(*args)))
+            results.append((ticker, list(om.sync_open_intents(*args))))
         except Exception as e:
             logger.error(f"Order sync failed for {ticker}: {e}", exc_info=True)
     return results
@@ -2147,13 +2147,24 @@ def _run_position_reconciliation(
         # leave tickers with an order still working out of the comparison:
         # the ledger moves only on confirmed fills, so a fill arriving
         # between the two reads would otherwise look like drift and halt.
-        _sync_orders(order_manager_map, bot_state)
+        synced = _sync_orders(order_manager_map, bot_state)
         # Only orders known to be working count; a quarantined (uncertain)
         # intent is an unknown outcome and drift beside it must still halt.
+        # Exception: a recent order whose lookup failed just now. The outage may
+        # have ended before the positions are read below, and its fill would look
+        # like drift. The next pass decides.
+        unread = {
+            result["intent_id"]
+            for _, results in synced
+            for result in results
+            if result.get("lookup_failed")
+        }
+        recent = (datetime.now(ET) - timedelta(minutes=30)).isoformat()
         busy = {
             i["ticker"]
             for i in bot_state.list_open_intents()
             if i.get("status") in ("submitting", "submitted", "partially_filled")
+            or (i["intent_id"] in unread and str(i.get("created_at")) > recent)
         }
         try:
             alpaca_positions = broker.get_all_positions()

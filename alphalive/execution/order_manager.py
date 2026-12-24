@@ -1258,6 +1258,7 @@ class OrderManager:
                     return {
                         "action": "quarantine",
                         "detail": f"broker lookup unavailable: {lookup_error}",
+                        "lookup_failed": True,
                     }
 
                 if current.get("is_quarantine") or str(
@@ -1912,7 +1913,11 @@ class OrderManager:
         action = reconciliation["action"]
 
         if action in ("quarantine", "superseded"):
-            return {"outcome": "quarantine", "detail": reconciliation["detail"]}
+            return {
+                "outcome": "quarantine",
+                "detail": reconciliation["detail"],
+                "lookup_failed": reconciliation.get("lookup_failed", False),
+            }
 
         if action == "abandoned":
             # Never sent (or never seen by the broker past the grace
