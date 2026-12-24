@@ -259,9 +259,9 @@ class TelegramCommandListener:
             if now - ts < self.rate_limit_window
         ]
 
-        # /pause is the kill switch: it is never refused.
+        # The commands that reduce risk are never refused.
         if (
-            command != "/pause"
+            command not in ("/pause", "/close_all", "/confirm_close")
             and len(self.command_timestamps[self.chat_id]) >= self.rate_limit_max
         ):
             logger.warning(f"Rate limit exceeded for chat_id {self.chat_id}")

@@ -133,6 +133,17 @@ def test_pause_is_never_rate_limited(bot):
     assert b.rm.global_risk.is_manual_paused()
 
 
+def test_closing_everything_is_never_rate_limited(bot):
+    """Ten queued /status messages held back a request to sell."""
+    b = bot()
+    hold(b)
+    for _ in range(12):
+        b.listener._handle_command("/help")
+    b.listener._handle_command("/close_all")
+    b.listener._handle_command("/confirm_close")
+    assert len(_sells(b.sim)) == 1
+
+
 def test_command_addressed_to_the_bot_in_a_group(bot):
     b = bot()
     b.listener._handle_command("/pause@my_trading_bot")
