@@ -6,11 +6,12 @@ Tests for the RiskManager and GlobalRiskManager classes.
 
 import os
 import pytest
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from alphalive.execution.risk_manager import RiskManager, GlobalRiskManager
+from alphalive.state import BotState
 from alphalive.strategy_schema import Risk, Execution
 
 ET = ZoneInfo("America/New_York")
@@ -536,6 +537,57 @@ def test_reset_daily_uses_et_day_not_host_local_day(risk_manager):
     assert risk_manager.consecutive_losses == 0
     assert risk_manager.trading_paused_by_circuit_breaker is False
     assert risk_manager.last_reset_date == date(2026, 8, 16)
+
+
+def test_second_reset_on_the_same_day_keeps_the_loss(risk_manager):
+    """Every order calls reset_daily(): the loss of the day must survive it."""
+    risk_manager.reset_daily()
+    risk_manager.daily_pnl = -500.0
+    risk_manager.consecutive_losses = 2
+    risk_manager.trades_today = 4
+    risk_manager.trading_paused_by_circuit_breaker = True
+
+    risk_manager.reset_daily()
+
+    assert risk_manager.daily_pnl == -500.0
+    assert risk_manager.consecutive_losses == 2
+    assert risk_manager.trades_today == 4
+    assert risk_manager.trading_paused_by_circuit_breaker is True
+
+
+def test_new_day_is_saved_and_can_send_its_alerts_again(risk_manager, tmp_path):
+    state = BotState(str(tmp_path / "state.json"))
+    risk_manager.attach_state(state, "AAPL")
+    risk_manager.record_order_submitted("AAPL")
+    risk_manager.fill_history_complete = False
+    risk_manager._trade_limit_alerted = True
+    risk_manager._daily_loss_alerted = True
+    tomorrow = datetime.now(ET) + timedelta(days=1)
+
+    with patch("alphalive.execution.risk_manager.datetime", wraps=datetime) as clock:
+        clock.now.return_value = tomorrow
+        risk_manager.reset_daily()
+
+    assert risk_manager.fill_history_complete is True
+    assert risk_manager._trade_limit_alerted is False
+    assert risk_manager._daily_loss_alerted is False
+    day = tomorrow.date().isoformat()
+    saved = BotState(str(tmp_path / "state.json")).get_risk_counters("AAPL", day)
+    assert saved["trades_today"] == 0
+
+
+def test_position_size_at_its_limits(risk_manager):
+    def size(equity, held=0.0):
+        return risk_manager.calculate_position_size(
+            "AAPL", "BUY", 1.0, equity, existing_position_value=held
+        )
+
+    assert size(0) == size(-5) == 0
+    assert size(10_000, held=400) == 600
+    assert size(10_000, held=1_000) == size(10_000, held=1_500) == 0
+    # Alpaca takes an order of exactly one dollar, not one of 99 cents.
+    assert size(10) == size(10_000, held=999) == 1
+    assert size(9.9) == size(10_000, held=999.01) == 0
 
 
 def test_global_risk_manager_initialization():
