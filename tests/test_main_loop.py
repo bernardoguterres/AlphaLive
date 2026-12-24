@@ -296,6 +296,31 @@ def test_main_after_hours_sends_eod_summary_then_sleeps(main_mocks):
     main_mocks["sleep"].assert_called_with(1800)
 
 
+@pytest.mark.parametrize("sent", [True, False])
+def test_restart_after_the_close_does_not_repeat_the_summary(main_mocks, sent):
+    main_mocks["state"].already_sent_eod.return_value = sent
+    main_mocks["broker"].is_market_open.return_value = False
+    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
+    with patch("alphalive.main.datetime") as m_dt:
+        m_dt.now.return_value = datetime(2024, 1, 2, 18, 0, tzinfo=ET)
+        main_module.main(config_path="dummy.json")
+    main_mocks["state"].already_sent_eod.assert_called_with("2024-01-02")
+    assert main_mocks["notifier"].send_daily_summary.call_count == (0 if sent else 1)
+    if not sent:
+        main_mocks["state"].mark_eod_sent.assert_called_once_with("2024-01-02")
+
+
+def test_every_pass_leaves_a_sign_of_life(main_mocks):
+    main_mocks["broker"].is_market_open.side_effect = RuntimeError("down")
+    main_mocks["sleep"].side_effect = _sleep_raises_after(2)
+    with patch("alphalive.health.create_health_server") as health:
+        with pytest.raises(KeyboardInterrupt):
+            main_module.main(config_path="dummy.json")
+    assert main_mocks["state"].mark_alive.call_count == 2
+    reports = [c.args[0] for c in health.return_value.update_health_data.mock_calls]
+    assert sum("last_loop" in report for report in reports) == 2
+
+
 def test_main_holiday_closure_sleeps_5_minutes(main_mocks):
     """Weekday, within normal trading hours, but broker reports market closed
     (e.g. a market holiday) - falls through to the generic 5-minute sleep."""

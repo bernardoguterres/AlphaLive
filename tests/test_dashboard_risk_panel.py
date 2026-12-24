@@ -1,6 +1,7 @@
 """What the dashboard says about pauses, limits and missing data."""
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -128,3 +129,37 @@ def test_server_time_has_an_offset(setup):
         setup.client.get("/api/health").json()["server_time"],
     ):
         assert datetime.fromisoformat(shown).utcoffset() is not None
+
+
+def _health(s):
+    feed = dashboard_server._build_payload()["health"]
+    rest = s.client.get("/api/health").json()
+    for key in ("bot_last_seen", "bot_silent", "last_morning_check_date"):
+        assert rest[key] == feed[key]
+    return feed
+
+
+@pytest.mark.parametrize(
+    "market_open, minutes, silent",
+    [(True, 2, False), (True, 15, True), (False, 31, False), (False, 60, True)],
+)
+def test_a_bot_that_stopped_is_shown(setup, market_open, minutes, silent):
+    """With the process gone every stop-loss is off, and the page looked the
+    same as before."""
+    setup.broker.get_market_hours.return_value = {"is_open": market_open}
+    assert _health(setup)["bot_silent"] is None  # never seen: nothing to say
+    setup.state.mark_alive()
+    assert _health(setup)["bot_silent"] is False
+    seen = datetime.now(ET) - timedelta(minutes=minutes)
+    Path(f"{setup.file}.alive").write_text(seen.isoformat())
+    health = _health(setup)
+    assert health["bot_silent"] is silent
+    assert datetime.fromisoformat(health["bot_last_seen"]) == seen
+
+
+def test_daily_signal_check_is_shown(setup):
+    """The field on the page was never written, so it always said Pending."""
+    assert _health(setup)["last_morning_check_date"] is None
+    setup.state.mark_daily_eval_done("AAPL", "2024-03-11")
+    setup.state.mark_daily_eval_done("SPY", "2024-03-12")
+    assert _health(setup)["last_morning_check_date"] == "2024-03-12"

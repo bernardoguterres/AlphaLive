@@ -5,6 +5,7 @@ Minimal HTTP server for Railway healthcheck monitoring.
 Runs on daemon thread to not block main trading loop.
 """
 
+import hmac
 import os
 import json
 import logging
@@ -18,6 +19,9 @@ from alphalive.utils.env_bool import read_bool_env
 logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
+
+# The trading loop sleeps for 30 minutes at most (nights and weekends).
+STALLED_AFTER_S = 45 * 60
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -65,8 +69,8 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
             return
 
         # Verify authentication
-        request_secret = self.headers.get("X-Health-Secret")
-        if request_secret != self.secret:
+        request_secret = self.headers.get("X-Health-Secret") or ""
+        if not hmac.compare_digest(request_secret.encode(), self.secret.encode()):
             logger.warning(
                 f"Health check unauthorized: wrong secret from {self.client_address[0]}"
             )
@@ -85,9 +89,15 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         else:
             uptime = "unknown"
 
+        # This server answers from its own thread, also when the loop hangs.
+        last_loop = self.health_data.get("last_loop")
+        stalled = last_loop is not None and (
+            datetime.now(ET) - datetime.fromisoformat(last_loop)
+        ).total_seconds() > STALLED_AFTER_S
+
         # Build response payload
         payload = {
-            "status": "ok",
+            "status": "stalled" if stalled else "ok",
             "uptime": uptime,
             "last_check": datetime.now(ET).isoformat(),
             **self.health_data,
@@ -110,8 +120,6 @@ class HealthServer:
         health = HealthServer(
             port=8080,
             health_data={
-                "warmup_complete": True,
-                "bars_loaded": 252,
                 "trading_paused": False,
                 "dry_run": False,
                 "paper": True
@@ -214,8 +222,7 @@ def create_health_server(
         trading_paused_display = True
 
     health_data = {
-        "warmup_complete": True,  # Updated after first signal check
-        "bars_loaded": 0,  # Updated after market data fetch
+        "last_loop": None,  # Updated on every pass of the trading loop
         "trading_paused": trading_paused_display,
         "dry_run": dry_run,
         "paper": paper,

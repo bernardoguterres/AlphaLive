@@ -170,6 +170,7 @@
       <span :class="mode().tone" x-text="mode().label"></span>
       <span :class="risk?.trading_paused ? 'warning' : ''" x-text="!risk ? 'Trading -' : risk.trading_paused ? 'No new entries: ' + risk.halts.join(', ') : 'Trading enabled'"></span>
       <span class="loss" x-show="health?.state_error" x-text="health?.state_error"></span>
+      <span class="loss" x-show="health?.bot_silent" x-text="'Bot not running? Last seen ' + dateTime(health?.bot_last_seen)"></span>
       <span x-text="!health ? 'Market -' : health.market?.is_open ? 'Market open' : 'Market closed'"></span>
       <span :class="health && !health.broker_connected ? 'loss' : ''"
             :title="health?.broker_error ?? ''"
@@ -324,8 +325,9 @@
           <div class="section-head"><h2 id="runtime-title">Runtime</h2></div>
           <dl class="kv">
             <div><dt>Bot started</dt><dd class="num" x-text="dateTime(health?.last_startup)"></dd></div>
+            <div><dt>Bot last seen</dt><dd class="num" :class="health?.bot_silent ? 'loss' : ''" x-text="dateTime(health?.bot_last_seen)"></dd></div>
             <div><dt>State file saved</dt><dd class="num" x-text="time(health?.last_saved)"></dd></div>
-            <div><dt>Morning check</dt><dd class="num" :class="health?.last_morning_check_date ? '' : 'muted'" x-text="health?.last_morning_check_date ?? 'Pending'"></dd></div>
+            <div><dt>Last daily signal check</dt><dd class="num" :class="health?.last_morning_check_date ? '' : 'muted'" x-text="health?.last_morning_check_date ?? 'None yet'"></dd></div>
             <div><dt>Day trades (PDT count)</dt><dd class="num" x-text="account?.daytrade_count ?? '-'"></dd></div>
           </dl>
         </section>

@@ -449,6 +449,30 @@ def _server_time() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# The trading loop passes every 30 seconds while the market is open (minutes, if
+# requests have to be repeated) and at least every 30 minutes otherwise.
+_SILENT_AFTER_S = {True: 600, False: 2700}
+
+
+def _bot_status(state: Dict[str, Any], market: Optional[Dict[str, Any]]) -> dict:
+    """Last sign of life and last daily check. bot_silent is None if the bot
+    never left a sign of life."""
+    try:
+        with open(os.getenv("STATE_FILE", _DEFAULT_STATE_FILE) + ".alive") as f:
+            seen = datetime.fromisoformat(f.read().strip())
+        age = (datetime.now(timezone.utc) - seen).total_seconds()
+        silent = age > _SILENT_AFTER_S[bool(market and market["is_open"])]
+    except (OSError, ValueError, TypeError):
+        seen = silent = None
+    return {
+        "bot_last_seen": _dt_str(seen),
+        "bot_silent": silent,
+        "last_morning_check_date": max(
+            state.get("daily_eval_dates", {}).values(), default=None
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -566,7 +590,7 @@ def _build_payload() -> Dict[str, Any]:
 
     out["health"] = {
         "last_startup": state.get("last_startup"),
-        "last_morning_check_date": state.get("last_morning_check_date"),
+        **_bot_status(state, market),
         "last_eod_summary_date": state.get("last_eod_summary_date"),
         "last_saved": state.get("last_saved"),
         "market": market,
@@ -856,7 +880,7 @@ async def api_health():
         broker_err = str(exc)
     return {
         "last_startup": state.get("last_startup"),
-        "last_morning_check_date": state.get("last_morning_check_date"),
+        **_bot_status(state, market),
         "last_eod_summary_date": state.get("last_eod_summary_date"),
         "last_saved": state.get("last_saved"),
         "market": market,

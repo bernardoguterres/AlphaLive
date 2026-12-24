@@ -1991,7 +1991,7 @@ def main(
     # if HEALTH_SECRET isn't set).
     from alphalive.health import create_health_server
 
-    create_health_server(
+    health = create_health_server(
         all_strategy_configs[0],
         dry_run=app_config.dry_run,
         paper=app_config.broker.paper,
@@ -2301,6 +2301,8 @@ def main(
         try:
             now_et = datetime.now(ET)
             current_day = now_et.strftime("%Y-%m-%d")
+            bot_state.mark_alive()
+            health.update_health_data({"last_loop": now_et.isoformat()})
 
             # --- Check command listener thread health ---
             if cmd_listener is not None and not cmd_listener.thread.is_alive():
@@ -2317,7 +2319,8 @@ def main(
                 today_str = current_day
                 morning_checks_done = set()
                 last_signal_check_map = {}
-                eod_summary_sent = False
+                # Not again after a restart in the evening.
+                eod_summary_sent = bot_state.already_sent_eod(current_day) is True
                 eod_summary_retry = False
                 peak_equity_today = 0.0
                 # Restore today's morning equity if this "new day" is really a
@@ -2359,6 +2362,7 @@ def main(
                         _pause_reason = "TRADING_PAUSED env var"
                 except ValueError:
                     _pause_reason = "TRADING_PAUSED env var (malformed - failing safe)"
+            health.update_health_data({"trading_paused": _pause_reason is not None})
             if _pause_reason:
                 logger.info(f"New entries paused ({_pause_reason}); exits stay active")
 
@@ -2387,6 +2391,7 @@ def main(
                             _send_eod_summary(
                                 order_manager_map, broker, morning_equity, notifier
                             )
+                            bot_state.mark_eod_sent(current_day)
                             logger.info("EOD summary sent.")
                         except Exception as e:
                             logger.error(f"EOD summary error: {e}", exc_info=True)
@@ -2536,6 +2541,7 @@ def main(
                     _send_eod_summary(
                         order_manager_map, broker, morning_equity, notifier
                     )
+                    bot_state.mark_eod_sent(current_day)
                     logger.info("=== End of Day Summary ===")
                 except Exception as e:
                     logger.error(f"EOD summary error: {e}", exc_info=True)
@@ -2554,6 +2560,7 @@ def main(
                     _send_eod_summary(
                         order_manager_map, broker, morning_equity, notifier
                     )
+                    bot_state.mark_eod_sent(current_day)
                     logger.info("EOD summary sent (retry succeeded)")
                 except Exception as e:
                     logger.error(f"EOD summary retry failed: {e}", exc_info=True)

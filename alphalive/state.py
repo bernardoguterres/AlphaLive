@@ -1129,6 +1129,17 @@ class BotState:
         self.state["last_startup"] = datetime.now(ET).isoformat()
         self.save()
 
+    def mark_alive(self) -> None:
+        """Sign of life of the trading loop, once per pass. It has its own small
+        file; the dashboard shows when it stops being written."""
+        alive_file = f"{self.state_file}.alive"
+        try:
+            with open(f"{alive_file}.tmp", "w") as f:
+                f.write(datetime.now(ET).isoformat())
+            os.replace(f"{alive_file}.tmp", alive_file)
+        except OSError as e:
+            logger.warning(f"Could not write {alive_file}: {e}")
+
     @_synchronized
     def add_daily_pnl(self, pnl: float):
         """

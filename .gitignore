@@ -61,7 +61,7 @@ Thumbs.db
 
 # State files
 *.json.bak
-alphalive_state.json
+alphalive_state.json*
 /tmp/
 
 CLAUDE.md

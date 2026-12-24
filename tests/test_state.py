@@ -7,6 +7,9 @@ Tests for alphalive/state.py - state persistence across Railway restarts.
 import os
 import json
 import tempfile
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import pytest
 from unittest.mock import Mock, patch
 
@@ -283,8 +286,6 @@ def test_health_returns_200_with_correct_secret(sample_strategy_dict):
         health = HealthServer(
             port=8081,  # Use different port to avoid conflicts
             health_data={
-                "warmup_complete": True,
-                "bars_loaded": 252,
                 "trading_paused": False,
                 "dry_run": False,
                 "paper": True,
@@ -310,11 +311,22 @@ def test_health_returns_200_with_correct_secret(sample_strategy_dict):
             assert data["status"] == "ok"
             assert "uptime" in data
             assert "last_check" in data
-            assert data["warmup_complete"] is True
-            assert data["bars_loaded"] == 252
             assert data["trading_paused"] is False
             assert data["dry_run"] is False
             assert data["paper"] is True
+
+            # The loop reports in; a loop that hangs does not.
+            for minutes, status in ((0, "ok"), (50, "stalled")):
+                seen = datetime.now(ZoneInfo("America/New_York"))
+                health.update_health_data(
+                    {"last_loop": (seen - timedelta(minutes=minutes)).isoformat()}
+                )
+                answer = requests.get(
+                    "http://localhost:8081/",
+                    headers={"X-Health-Secret": "test_secret_123"},
+                    timeout=2,
+                )
+                assert answer.json()["status"] == status
 
         finally:
             health.stop()
