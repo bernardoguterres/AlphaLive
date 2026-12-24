@@ -161,6 +161,7 @@ def _setup_test_environment(temp_state_file, strategy_name="bollinger_rsi_combo"
     )
     mock_broker.get_position.return_value = None
     mock_broker.get_all_positions.return_value = []
+    mock_broker.get_order_by_client_id.return_value = None
 
     risk_mgr = RiskManager(
         risk_config=strat_cfg.risk,

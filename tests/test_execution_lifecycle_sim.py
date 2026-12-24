@@ -183,9 +183,8 @@ def test_rejected_and_cancelled_orders_leave_no_phantom_position(sim, tmp_path):
     assert om.broker.get_position("AAPL").qty == 30.0
 
 
-def test_timeout_after_broker_accepts_yields_exactly_one_order(sim, tmp_path):
-    om, rm, state = build(sim, tmp_path / "s.json")
-    # The broker creates the order, then stalls past the 1s client timeout.
+def drop_next_order_response(sim):
+    """The broker creates the order, then stalls past the 1s client timeout."""
     ctl(
         sim,
         "fault",
@@ -195,10 +194,88 @@ def test_timeout_after_broker_accepts_yields_exactly_one_order(sim, tmp_path):
         count=1,
         seconds=3,
     )
+
+
+@pytest.mark.parametrize("duplicate_status", [409, 422])
+def test_timeout_after_broker_accepts_yields_exactly_one_order(
+    sim, tmp_path, duplicate_status
+):
+    sim.state.duplicate_status = duplicate_status
+    om, rm, state = build(sim, tmp_path / "s.json")
+    drop_next_order_response(sim)
     r = submit(om, BUY)
-    # The retry under the SAME client_order_id hits 409 and recovers the order.
+    # The retry under the SAME client_order_id is refused as a duplicate; that
+    # proves the first attempt landed, so the order is recovered, not rejected.
     assert r["status"] == "success"
     assert len(sim.client_ids()) == 1
+    # A later decision must not add a second order on top of the live one.
+    assert submit(om, BUY)["status"] == "blocked"
+    assert len(sim.client_ids()) == 1
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    assert ledger_qty(state) == 100.0
+
+
+@pytest.mark.parametrize("duplicate_status", [409, 422])
+def test_close_timeout_after_broker_accepts_sells_once(
+    sim, tmp_path, duplicate_status
+):
+    sim.state.duplicate_status = duplicate_status
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    drop_next_order_response(sim)
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    sells = [o for o in sim.state.orders.values() if o["side"] == "sell"]
+    assert len(sells) == 1
+
+
+@pytest.mark.parametrize(
+    "message", ["market is closed", "unknown symbol AAPL", "invalid qty"]
+)
+def test_rejected_retry_does_not_disown_an_accepted_first_attempt(
+    sim, tmp_path, monkeypatch, message
+):
+    """The retry can be refused for a reason of its own (the market closed in
+    between). The first attempt is still live and must stay tracked."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    create = sim.state.create_order
+
+    def refuse_retry(body):
+        if body["client_order_id"] in sim.state.by_client:
+            return None, (422, {"code": 42210000, "message": message})
+        return create(body)
+
+    monkeypatch.setattr(sim.state, "create_order", refuse_retry)
+    drop_next_order_response(sim)
+    r = submit(om, BUY)
+    assert r["status"] == "success" and r["order_status"] == "submitted"
+    assert [i["status"] for i in state.list_open_intents()] == ["submitted"]
+    assert os.environ["TRADING_PAUSED"] == "false"
+
+
+def test_duplicate_refusal_with_failed_lookup_is_quarantined(
+    sim, tmp_path, monkeypatch
+):
+    """A duplicate refusal proves an order exists. If it cannot be fetched the
+    outcome is unknown, never rejected."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    monkeypatch.setattr(retry, "time", Mock())
+    drop_next_order_response(sim)
+    ctl(
+        sim,
+        "fault",
+        path="/v2/orders:by_client_order_id",
+        method="GET",
+        mode="error404",
+        count=1,
+    )
+    assert submit(om, BUY)["status"] == "error"
+    assert [i["status"] for i in state.list_open_intents()] == ["uncertain"]
+    # The next sync finds the order and the position is tracked again.
+    om.sync_open_intents()
     ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
     om.sync_open_intents()
     assert ledger_qty(state) == 100.0

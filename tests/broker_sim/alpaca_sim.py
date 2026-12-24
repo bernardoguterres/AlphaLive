@@ -67,13 +67,16 @@ class SimState:
         self.report_overrides = {}  # client_order_id -> dict
         self.is_open = True
         self.requests = []
+        # HTTP status for a reused client_order_id. Alpaca is reported to answer
+        # 422; 409 is what AlphaLive originally assumed, so tests cover both.
+        self.duplicate_status = 422
 
     # ---- orders -------------------------------------------------------
     def create_order(self, body):
         coid = body.get("client_order_id") or uuid.uuid4().hex
         if coid in self.by_client:
             return None, (
-                409,
+                self.duplicate_status,
                 {"code": 40010001, "message": "client_order_id must be unique"},
             )
         qty = float(body["qty"])

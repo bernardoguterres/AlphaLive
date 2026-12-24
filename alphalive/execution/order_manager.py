@@ -1182,22 +1182,23 @@ class OrderManager:
         OrderError.status_code when the broker has wrapped the original
         APIError - see AlpacaBroker._execute()), not error strings:
         - 403 Forbidden          → no retry (insufficient buying power)
-        - 409 Conflict           → duplicate client_order_id: a previous attempt
-                                   already placed this order. Recover it via
-                                   get_order_by_client_id and return it as
-                                   success - this is what makes retries after
-                                   ambiguous failures genuinely idempotent.
+        - 409 Conflict           → duplicate client_order_id, no retry
         - 422 Unprocessable      → no retry; sub-case by message (market closed / bad symbol)
         - 429 Too Many Requests  → retry with 4s/8s/16s backoff
         - 5xx / unknown 4xx      → retry with 2s/4s/8s backoff
         - Non-API exceptions     → retry with 2s/4s/8s backoff (network, timeout)
+
+        A 403/409/422 only refuses the attempt it answers. An earlier attempt
+        whose response was lost may already have created the order, so every
+        refusal is first checked against the broker by client_order_id (see
+        _submit_or_recover).
 
         Args:
             order_func: Zero-argument callable that places the order.
             ticker: Ticker symbol (for error messages).
             max_retries: Maximum retry attempts.
             client_order_id: Idempotency key the order was placed with -
-                used to recover the existing order on a 409.
+                used to recover an order an earlier attempt created.
 
         Returns:
             Order object from broker.
@@ -1262,11 +1263,8 @@ class OrderManager:
                     raise ValueError("Insufficient buying power")
 
                 if status == 409:
-                    # Idempotency recovery needs to *return* the existing
-                    # order rather than raise, which classify() can't do -
-                    # mark FATAL so retry_with_backoff re-raises the
-                    # original exception immediately (no retry), and the
-                    # outer except block below performs the recovery.
+                    # Duplicate whose order could not be found: outcome
+                    # unknown, and resubmitting the same ID cannot help.
                     return RetryOutcome(RetryDecision.FATAL)
 
                 if status == 422:
@@ -1347,27 +1345,49 @@ class OrderManager:
                 ),
             )
 
+        return retry_with_backoff(
+            lambda: self._submit_or_recover(order_func, ticker, client_order_id),
+            classify=_classify,
+            max_retries=max_retries,
+            base_delay=2.0,
+            multiplier=2.0,
+        )
+
+    def _submit_or_recover(
+        self, order_func, ticker: str, client_order_id: Optional[str]
+    ):
+        """Submit once; if the broker refuses, return the order an earlier
+        attempt already created under this client_order_id, if there is one.
+
+        Alpaca refuses a reused client_order_id with 409 or 422, and a retry
+        can also be refused for its own reasons (market just closed, buying
+        power now reserved by the first attempt). None of these say the first
+        attempt failed. Raises the original refusal only when the broker
+        confirms it has no such order.
+        """
         try:
-            return retry_with_backoff(
-                order_func,
-                classify=_classify,
-                max_retries=max_retries,
-                base_delay=2.0,
-                multiplier=2.0,
-            )
+            return order_func()
         except (AlpacaAPIError, OrderError) as e:
-            if e.status_code == 409:
-                logger.info(
-                    f"Idempotency: duplicate client_order_id for {ticker}. "
-                    f"Order was already placed by a previous attempt - "
-                    f"recovering the existing order."
-                )
-                if client_order_id is not None:
-                    existing = self.broker.get_order_by_client_id(client_order_id)
-                    if existing is not None:
-                        return existing
-                # Couldn't recover the original order - surface the 409
+            if client_order_id is None or e.status_code not in (403, 409, 422):
                 raise
+            try:
+                existing = self.broker.get_order_by_client_id(client_order_id)
+            except Exception as lookup_error:
+                # No status_code: the outcome is unknown, not rejected.
+                raise OrderError(
+                    f"Order refused ({e}) and the lookup of {client_order_id} "
+                    f"failed: {lookup_error}"
+                ) from e
+            if existing is not None:
+                logger.info(
+                    f"Idempotency: {ticker} order {client_order_id} was already "
+                    f"placed by an earlier attempt - recovering it (retry "
+                    f"refused with HTTP {e.status_code})."
+                )
+                return existing
+            if e.status_code == 422 and "client_order_id" in str(e).lower():
+                # The broker says the ID is taken but cannot show the order.
+                raise OrderError(str(e), status_code=409) from e
             raise
 
     def _check_recent_order(self, ticker: str, side: str) -> Optional[Dict[str, Any]]:
