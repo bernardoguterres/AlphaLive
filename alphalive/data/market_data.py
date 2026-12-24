@@ -38,6 +38,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.common.exceptions import APIError as AlpacaAPIError
 
 from alphalive.broker.transport import install_request_timeout
+from alphalive.utils.market_holidays import is_nyse_holiday
 from alphalive.utils.retry import RetryDecision, RetryOutcome, retry_with_backoff
 
 logger = logging.getLogger(__name__)
@@ -509,10 +510,11 @@ class MarketDataFetcher:
         fetch time as `as_of`. Two independent checks can each mark the
         trailing week incomplete:
 
-          1. Data-driven: the week's Friday is later than the last daily
-             bar actually present in `df` (date-only comparison - if the
-             data doesn't reach that Friday at all, there's nothing
-             session-completion could rescue).
+          1. Data-driven: the week's last session (its Friday, or the
+             Thursday when the exchange is closed that Friday) is later than
+             the last daily bar actually present in `df` (date-only
+             comparison - if the data doesn't reach that session at all,
+             there's nothing session-completion could rescue).
           2. as_of-driven: comparing `as_of` against the week's Friday
              calendar date is not sufficient by itself - a `df` that (per
              upstream API behavior) already contains a same-day, still-
@@ -556,7 +558,12 @@ class MarketDataFetcher:
             last_daily_date = df.index[-1].normalize()
             last_weekly_label = weekly.index[-1].normalize()
 
-            incomplete_per_data = last_weekly_label > last_daily_date
+            # The week is over with its last session, a Thursday when the
+            # exchange is closed on the Friday.
+            last_session = last_weekly_label
+            while is_nyse_holiday(last_session.date()):
+                last_session -= pd.Timedelta(days=1)
+            incomplete_per_data = last_session > last_daily_date
 
             incomplete_per_as_of = False
             if as_of is not None:

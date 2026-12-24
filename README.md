@@ -83,7 +83,7 @@ Each loop iteration checks the market and the dashboard's pause file, then runs 
 
 **Position reconciliation** compares live positions against the persisted ledger, not order history: once at startup (adopting/removing drift with a Telegram notice, not a halt) and again every 30 minutes (where disagreement halts trading). A greater than 20% overnight move skips the check and alerts via Telegram rather than trading a split-distorted bar.
 
-**Weekly scheduling for `1Week` strategies** evaluates once per ISO calendar week, on the first open session that week, gated by a persisted per-ticker week key so a same-week restart never re-evaluates, and excludes the current, incomplete weekly bar. Completeness is judged against the regular 16:00 ET close and does not model exchange early-close calendars.
+**Weekly scheduling for `1Week` strategies** evaluates once per ISO calendar week, on the first open session that week, gated by a persisted per-ticker week key so a same-week restart never re-evaluates, and excludes the current, incomplete weekly bar. A week whose Friday is a regular exchange holiday is complete with its Thursday session. Completeness is judged against the regular 16:00 ET close and does not model exchange early-close calendars.
 
 ---
 

@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 
 from alphalive.data.market_data import MarketDataFetcher
+from alphalive.utils.market_holidays import nyse_holidays
 
 ET = ZoneInfo("America/New_York")
 
@@ -84,6 +85,45 @@ def test_tuesday_after_monday_holiday_uses_previous_completed_week(fetcher):
 
     assert _ts("2024-01-19") not in weekly.index
     assert _ts("2024-01-12") in weekly.index
+
+
+@pytest.mark.parametrize(
+    "friday", ["2024-03-29", "2025-07-04", "2026-06-19", "2026-12-25", "2027-01-01"]
+)
+def test_monday_after_friday_holiday_uses_that_completed_week(fetcher, friday):
+    """The exchange was closed on the Friday, so Thursday's bar completes the
+    week. It used to be dropped, which made Monday's check fail as stale."""
+    thursday = pd.Timestamp(friday) - pd.Timedelta(days=1)
+    monday = pd.Timestamp(friday) + pd.Timedelta(days=3, hours=9, minutes=40)
+    df = _daily_df("2024-01-08", f"{thursday:%Y-%m-%d}")
+    weekly = fetcher._resample_to_weekly(df, as_of=monday)
+    assert weekly.index[-1] == _ts(friday)
+    assert weekly["close"].iloc[-1] == df["close"].iloc[-1]  # Thursday's close
+
+
+def test_missing_bar_on_an_open_friday_still_excludes_the_week(fetcher):
+    df = _daily_df("2024-01-08", "2024-02-01")  # no bar for Friday, 2 February
+    weekly = fetcher._resample_to_weekly(df, as_of=_ts("2024-02-05 09:40"))
+    assert weekly.index[-1] == _ts("2024-01-26")
+
+
+def test_nyse_holidays_match_the_published_calendar():
+    def published(year, *days):
+        return {pd.Timestamp(f"{year}-{d}").date() for d in days}
+
+    assert nyse_holidays(2021) == published(
+        2021, "01-01", "01-18", "02-15", "04-02", "05-31", "07-05", "09-06", "11-25",
+        "12-24",
+    )  # fmt: skip
+    # 1 January 2022 was a Saturday: the exchange stayed open on 31 December.
+    assert nyse_holidays(2022) == published(
+        2022, "01-17", "02-21", "04-15", "05-30", "06-20", "07-04", "09-05", "11-24",
+        "12-26",
+    )  # fmt: skip
+    assert nyse_holidays(2026) == published(
+        2026, "01-01", "01-19", "02-16", "04-03", "05-25", "06-19", "07-03", "09-07",
+        "11-26", "12-25",
+    )  # fmt: skip
 
 
 def test_wednesday_incomplete_current_week_excluded(fetcher):
