@@ -2032,13 +2032,35 @@ def _warn_about_unmanaged(order_manager_map: dict, bot_state, notifier) -> None:
         )
 
 
+def _sync_orders(order_manager_map: dict, bot_state) -> list:
+    """Book new fills and finish the orders of every ticker. Returns pairs of
+    ticker and results (see OrderManager.sync_open_intents).
+
+    A ticker without a strategy (any more) can have an order as well, because
+    /close_all sells its position. The first manager follows that one up."""
+    work = [(ticker, om, ()) for ticker, om in order_manager_map.items()]
+    try:
+        others = {i["ticker"] for i in bot_state.list_open_intents()}
+        for ticker in sorted(others - set(order_manager_map)):
+            work.append((ticker, work[0][1], (ticker,)))
+    except Exception as e:
+        logger.error(f"Could not look for orders without a strategy: {e}")
+    results = []
+    for ticker, om, args in work:
+        try:
+            results.append((ticker, om.sync_open_intents(*args)))
+        except Exception as e:
+            logger.error(f"Order sync failed for {ticker}: {e}", exc_info=True)
+    return results
+
+
 def _reconcile_open_submission_intents(
     order_manager_map: dict, bot_state, notifier
 ) -> None:
     """Startup reconciliation for durable submission intents.
 
     Every intent a previous run left non-terminal is resolved against the
-    broker through OrderManager.sync_open_intents() - the same code path the
+    broker through _sync_orders() - the same code path the
     main loop runs every iteration: fills that happened while the bot was
     down are booked exactly once, finished orders get their terminal
     status, never-sent ("prepared") intents are abandoned. An intent that
@@ -2049,20 +2071,7 @@ def _reconcile_open_submission_intents(
         return
 
     logger.info(f"Startup: reconciling {len(open_intents)} open submission intent(s)")
-    configured = set(order_manager_map)
-    for intent in open_intents:
-        if intent["ticker"] not in configured:
-            logger.warning(
-                f"Startup: open submission intent {intent['intent_id']} for "
-                f"{intent['ticker']} but no OrderManager is configured for it - "
-                f"leaving it as-is for manual review."
-            )
-    for ticker, om in order_manager_map.items():
-        try:
-            results = om.sync_open_intents()
-        except Exception as e:
-            logger.error(f"Startup: intent reconciliation failed for {ticker}: {e}")
-            continue
+    for ticker, results in _sync_orders(order_manager_map, bot_state):
         for res in results:
             action = res.get("action") or res.get("outcome")
             logger.info(
@@ -2095,11 +2104,7 @@ def _run_position_reconciliation(
         # leave tickers with an order still working out of the comparison:
         # the ledger moves only on confirmed fills, so a fill arriving
         # between the two reads would otherwise look like drift and halt.
-        for om in order_manager_map.values():
-            try:
-                om.sync_open_intents()
-            except Exception as e:
-                logger.warning(f"Pre-reconciliation intent sync failed: {e}")
+        _sync_orders(order_manager_map, bot_state)
         # Only orders known to be working count; a quarantined (uncertain)
         # intent is an unknown outcome and drift beside it must still halt.
         busy = {
@@ -2723,11 +2728,7 @@ def main(
             # --- Order lifecycle sync: book broker-confirmed fills and resolve
             # finished/abandoned intents BEFORE any new decision, exit check
             # or reconciliation reads the ledger. ---
-            for _om in order_manager_map.values():
-                try:
-                    _om.sync_open_intents()
-                except Exception as e:
-                    logger.error(f"Order sync failed: {e}", exc_info=True)
+            _sync_orders(order_manager_map, bot_state)
             _sync_engines_with_ledger(signal_engine_map, bot_state)
             if not app_config.dry_run:
                 try:

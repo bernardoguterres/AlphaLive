@@ -299,3 +299,34 @@ def test_portfolio_count_includes_in_flight_buys(tmp_path):
     held = [SimpleNamespace(symbol="QQQ"), SimpleNamespace(symbol="MSFT")]
     assert M._portfolio_position_count([], st) == 2  # SPY + QQQ in flight
     assert M._portfolio_position_count(held, st) == 3  # MSFT, QQQ, SPY
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_sale_of_a_position_without_a_strategy_is_followed_up(sim, tmp_path, restart):
+    """MSFT is left from an older configuration. Sold with /close_all, it stayed
+    in the ledger for ever: every start asked to sell a position that was gone."""
+    sf = tmp_path / "state.json"
+    broker, state, g, n, oms, engs = _stack(sim, sf)
+    _ctl(sim, "price", symbol="MSFT", price=50.0)
+    broker.place_market_order("MSFT", 10, "buy", client_order_id="manual-1")
+    _ctl(sim, "fill", client_order_id="manual-1", qty=10, price=50.0)
+    M._sync_position_ledger(broker, state, n)
+    assert state.get_open_positions()["MSFT"]["qty"] == 10
+
+    # /close_all uses the first strategy's order manager for such a ticker.
+    assert oms["AAPL"].close_position("MSFT", reason="/close_all")["status"] == "pending"
+    _ctl(sim, "fill", client_order_id=sim.client_ids()[-1], qty=10, price=49.0)
+    if restart:
+        state.close()
+        broker, state, g, n, oms, engs = _stack(sim, sf)
+        M._reconcile_open_submission_intents(oms, state, n)
+    else:
+        M._sync_orders(oms, state)
+
+    assert state.get_open_positions() == {}
+    assert state.list_open_intents() == []
+    assert state.state["daily_pnl"] == pytest.approx(-10.0)
+    n.msgs.clear()
+    M._warn_about_unmanaged(oms, state, n)
+    M._run_position_reconciliation(broker, oms, _AppCfg, n, state)
+    assert n.msgs == []

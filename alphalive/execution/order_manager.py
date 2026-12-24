@@ -1153,9 +1153,9 @@ class OrderManager:
                 f"Check the order and the position at Alpaca."
             )
 
-    def sync_open_intents(self) -> List[Dict[str, Any]]:
-        """Reconcile every open intent for this manager's ticker against the
-        broker: book new fills, move finished orders to their terminal
+    def sync_open_intents(self, ticker: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Reconcile every open intent for this manager's ticker (or another
+        `ticker`, which has no manager of its own) against the broker: book new fills, move finished orders to their terminal
         status, abandon never-sent/never-seen ones. Called every main-loop
         iteration, at startup, and before any new order decision. Returns
         the per-intent reconciliation results (for logs/tests)."""
@@ -1163,7 +1163,7 @@ class OrderManager:
             return []
         results = []
         for intent in self.state.list_open_intents():
-            if intent["ticker"] != self.config.ticker:
+            if intent["ticker"] != (ticker or self.config.ticker):
                 continue
             try:
                 if intent["side"] == "CLOSE":
