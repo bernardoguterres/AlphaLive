@@ -332,6 +332,8 @@ class BotState:
             state = json.loads(raw)
             if not isinstance(state, dict):
                 raise ValueError("state file does not contain a JSON object")
+            if type(state.get("schema_version", 1)) is not int:
+                raise ValueError("schema_version is not a number")
         except (json.JSONDecodeError, ValueError) as e:
             return self._handle_unreadable_state(f"corrupted (invalid JSON): {e}")
 
@@ -358,7 +360,10 @@ class BotState:
                 backup = json.load(f)
         except Exception:
             backup = None
-        if isinstance(backup, dict):
+        if (
+            isinstance(backup, dict)
+            and type(backup.get("schema_version", 1)) is int
+        ):
             schema_version = backup.get("schema_version", 1)
             if schema_version > CURRENT_SCHEMA_VERSION:
                 raise StateSchemaError(

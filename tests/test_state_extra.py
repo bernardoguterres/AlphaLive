@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from alphalive.state import BotState
+from alphalive.state import BotState, StateCorruptionError
 
 ET = ZoneInfo("America/New_York")
 
@@ -214,3 +214,27 @@ def test_lost_state_file_is_restored_from_its_backup(tmp_path, monkeypatch, pers
 def test_first_start_without_backup_uses_defaults(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSISTENT_STORAGE", "true")
     assert BotState(str(tmp_path / "state.json")).get_open_positions() == {}
+
+
+@pytest.mark.parametrize("version", [None, "4", [], True])
+@pytest.mark.parametrize("damaged", ["main", "both"])
+def test_state_with_an_unusable_version_counts_as_damaged(
+    tmp_path, monkeypatch, version, damaged
+):
+    """It ended the start with a TypeError instead of the usual recovery."""
+    path = tmp_path / "state.json"
+    good = BotState(str(path))
+    good.record_position_open("AAPL", 1, 100.0)
+    good.close()
+    data = json.loads(path.read_text())
+    bad = json.dumps({**data, "schema_version": version})
+    path.write_text(bad)
+    backup = tmp_path / "state.json.bak"
+    backup.write_text(bad if damaged == "both" else json.dumps(data))
+
+    monkeypatch.setenv("PERSISTENT_STORAGE", "true")
+    if damaged == "both":
+        with pytest.raises(StateCorruptionError):
+            BotState(str(path))
+    else:
+        assert "AAPL" in BotState(str(path)).get_open_positions()
