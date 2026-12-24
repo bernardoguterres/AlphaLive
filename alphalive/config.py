@@ -400,7 +400,7 @@ def load_env() -> AppConfig:
         - LOG_LEVEL: Logging level (default: INFO)
         - DRY_RUN: Dry run mode (default: false)
         - TRADING_PAUSED: Pause trading (default: false)
-        - STATE_FILE: State file path (default: /tmp/alphalive_state.json)
+        - STATE_FILE: State file path (default: see default_state_file_path())
         - HEALTH_PORT: Health check port (default: 8080)
         - HEALTH_SECRET: Health check secret (default: "")
         - PERSISTENT_STORAGE: Enable persistent storage (default: false)

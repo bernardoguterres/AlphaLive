@@ -5,7 +5,7 @@ Lightweight state persistence to handle Railway restarts gracefully.
 Stores state in JSON file to persist across restarts.
 
 State is stored in STATE_FILE (env var):
-- Default: /tmp/alphalive_state.json (ephemeral, lost on Railway redeploy)
+- Default: see default_state_file_path() (lost on Railway redeploy)
 - For trailing stops: /mnt/data/alphalive_state.json (Railway Volume, persistent)
 
 CRITICAL: If trailing stops are enabled, PERSISTENT_STORAGE must be "true"

@@ -172,7 +172,7 @@ AlphaLive implements execution logic rather than claiming profitable performance
 
 ```bash
 git clone https://github.com/bernardoguterres/alphalive.git
-cd AlphaLive
+cd alphalive
 pip install -r requirements.txt
 cp .env.example .env   # add ALPACA_API_KEY / ALPACA_SECRET_KEY
 ```
