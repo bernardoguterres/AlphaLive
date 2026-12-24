@@ -1102,3 +1102,59 @@ def test_protective_shadow_survives_flat_ledger_restart(temp_state_file, strateg
 
     assert restarted.get_state() == engine.get_state()
     assert restarted._in_position is True and restarted._shadow_position is True
+
+
+def _stopped_out(state, config):
+    """The strategy was stopped out and waits for its own exit."""
+    engine = SignalEngine(config)
+    state.record_position_open(config.ticker, qty=10, entry_price=100.0)
+    main_module._sync_engines_with_ledger({config.ticker: engine}, state)
+    state.record_position_close(config.ticker)
+    engine.on_protective_exit(datetime(2024, 1, 10, 11, 0, tzinfo=ET))
+    state.save_engine_state(config.ticker, engine.get_state())
+
+
+def test_new_strategy_does_not_inherit_the_wait_of_the_old_one(temp_state_file):
+    """A ticker switched from one strategy to another after a stop-loss. The new
+    one waited for an exit of a position it never had, and did not buy."""
+    old = _make_strategy_config("trend_adaptive_rsi", {})
+    _stopped_out(BotState(temp_state_file), old)
+
+    new = _make_strategy_config("bollinger_rsi_combo", {})
+    assert new.ticker == old.ticker
+    engine = SignalEngine(new)
+    state = BotState(temp_state_file)
+    main_module._restore_engine_states([new], {new.ticker: engine}, state)
+
+    assert engine.get_state() == SignalEngine(new).get_state()
+
+
+def test_new_strategy_takes_over_a_held_position_from_the_ledger(temp_state_file):
+    old = _make_strategy_config("bollinger_rsi_combo", {})
+    state = BotState(temp_state_file)
+    state.record_position_open(old.ticker, qty=10, entry_price=100.0)
+    state.set_position_high(old.ticker, 107.0)
+    saved = {**SignalEngine(old).get_state(), "in_position": True}
+    saved.update(entry_price=100.0, peak_price=130.0, peak_bar_ts="2024-01-05")
+    state.save_engine_state(old.ticker, saved)
+
+    new = _make_strategy_config("trend_adaptive_rsi", {})
+    engine = SignalEngine(new)
+    main_module._restore_engine_states([new], {new.ticker: engine}, state)
+
+    now = engine.get_state()
+    assert now["in_position"] is True and now["entry_price"] == 100.0
+    assert now["peak_price"] == 107.0 and now["peak_bar_ts"] is None
+
+
+def test_state_saved_before_the_strategy_was_named_is_still_used(temp_state_file):
+    config = _make_strategy_config("trend_adaptive_rsi", {})
+    state = BotState(temp_state_file)
+    _stopped_out(state, config)
+    saved = state.get_engine_state(config.ticker)
+    saved.pop("strategy", None)
+    state.save_engine_state(config.ticker, saved)
+
+    engine = SignalEngine(config)
+    main_module._restore_engine_states([config], {config.ticker: engine}, state)
+    assert engine._shadow_position is True and engine._in_position is True

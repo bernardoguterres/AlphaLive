@@ -429,6 +429,14 @@ def _restore_engine_states(
         ticker = strategy_config.ticker
         engine = signal_engine_map[ticker]
         saved = bot_state.get_engine_state(ticker)
+        # Older versions did not save the name.
+        name = _strategy_key(strategy_config)
+        if saved and saved.get("strategy", name) != name:
+            logger.warning(
+                f"{ticker} now runs {name}: the state of {saved['strategy']} is dropped"
+            )
+            bot_state.clear_engine_state(ticker)
+            saved = None
         ledger_entry = bot_state.get_open_positions().get(ticker)
         if (
             saved

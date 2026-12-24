@@ -310,6 +310,7 @@ def test_vwap_restore_state_discards_legacy_short(sample_strategy_dict):
 
     assert engine.get_state() == {
         **snapshot,
+        "strategy": f"vwap_reversion/{engine.config.timeframe}",
         "in_position": False,
         "vwap_position": 0,
         "vwap_bars_since_signal": 10**9,
@@ -1285,6 +1286,7 @@ def _make_engine(sample_strategy_dict, name="greenblatt_weekly", params=None):
 def test_get_state_defaults_flat(sample_strategy_dict):
     engine = _make_engine(sample_strategy_dict)
     assert engine.get_state() == {
+        "strategy": f"{engine.strategy_name}/{engine.config.timeframe}",
         "in_position": False,
         "entry_price": 0.0,
         "peak_price": 0.0,

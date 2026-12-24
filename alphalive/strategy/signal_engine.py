@@ -280,6 +280,7 @@ class SignalEngine:
         and the greenblatt trailing-stop peak resets to the post-restart price.
         """
         state = {
+            "strategy": f"{self.strategy_name}/{self.config.timeframe}",
             "in_position": self._in_position,
             "entry_price": self._entry_price,
             "peak_price": self._peak_price,
