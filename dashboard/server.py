@@ -1183,3 +1183,10 @@ async def serve_logo():
     if not logo_path.exists():
         raise HTTPException(status_code=404, detail="logo.png not found")
     return FileResponse(logo_path)
+
+
+@app.get("/vendor/{name}")
+async def serve_library(name: str):
+    if name not in ("chart-4.4.3.js", "alpine-3.14.1.js"):
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(DASHBOARD_DIR / "vendor" / name, media_type="text/javascript")
