@@ -8,6 +8,7 @@ error handling and retry logic.
 
 import logging
 import os
+from math import isfinite
 from datetime import datetime
 from types import SimpleNamespace
 from typing import List, Optional, Dict, Any
@@ -855,18 +856,24 @@ class AlpacaBroker(BaseBroker):
             value = getattr(alpaca_position, field, None)
             return None if value is None else float(value)
 
+        def price(value):
+            # 0 looks like a crash to a stop-loss and like a target reached to
+            # a take-profit; NaN disables both.
+            usable = value is not None and isfinite(value) and value > 0
+            return value if usable else None
+
         qty = float(alpaca_position.qty)
-        average = number("avg_entry_price")
+        average = price(number("avg_entry_price"))
         if average is None and qty:
             cost = number("cost_basis")
-            average = None if cost is None else cost / qty
+            average = None if cost is None else price(cost / qty)
         plpc = number("unrealized_plpc")
         return Position(
             symbol=alpaca_position.symbol,
             qty=qty,
             side="long" if qty > 0 else "short",
             avg_entry_price=average,
-            current_price=number("current_price"),
+            current_price=price(number("current_price")),
             unrealized_pl=number("unrealized_pl"),
             unrealized_plpc=None if plpc is None else plpc * 100,  # percentage
             market_value=number("market_value"),

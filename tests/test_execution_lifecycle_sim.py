@@ -2728,6 +2728,37 @@ def test_stop_loss_uses_the_recorded_entry_when_the_broker_sends_none(
     assert len(_sells(sim)) == 1
 
 
+@pytest.mark.parametrize("field", ["avg_entry_price", "current_price"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_unusable_price_from_the_broker_sells_nothing(
+    sim, tmp_path, monkeypatch, field, value
+):
+    """With an entry price of 0 any price is above the target, and a current
+    price of 0 is below every stop: a healthy position was sold."""
+    om, rm, state, market_data = _held(sim, tmp_path)
+    client = om.broker.trading_client
+    read = client.get_all_positions
+
+    def answer():
+        positions = read()
+        for position in positions:
+            position.current_price = "101"
+            setattr(position, field, value)
+        return positions
+
+    monkeypatch.setattr(client, "get_all_positions", answer)
+    if field == "avg_entry_price":
+        market_data.get_current_price.return_value = 101.0
+    else:
+        market_data.get_current_price.side_effect = RuntimeError("no trade")
+    notifier = _exit_check(om, rm, state, market_data)
+    assert _sells(sim) == []
+    if field == "current_price":
+        assert "No price for AAPL" in str(notifier.send_error_alert.call_args)
+    else:
+        notifier.send_error_alert.assert_not_called()
+
+
 @pytest.mark.parametrize("qty, price", [(400.0, 25.0), (10.0, 1000.0)])
 def test_recorded_entry_is_not_used_for_a_split_position(
     sim, tmp_path, monkeypatch, qty, price
