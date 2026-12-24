@@ -428,7 +428,7 @@ class BotState:
             "pending_exits": {},  # {ticker: {...}} - sells decided, not yet carried out
             "submission_intents": {},  # {intent_id: {...}} - order submission-intent lifecycle
             "weekly_eval_keys": {},  # {ticker: "YYYY-Www"} - last evaluated ISO week per 1Week strategy
-            "judged_bars": {},  # {ticker: newest bar a completed check has judged}
+            "judged_bars": {},  # {ticker: {strategy, newest bar judged}}
             "daily_eval_dates": {},  # {ticker: "YYYY-MM-DD"} - last completed 1Day evaluation
             "telegram_paused": False,  # global Telegram /pause flag, survives restarts
             # {strategy_key: {date, trades_today, daily_pnl, consecutive_losses,
@@ -1062,14 +1062,26 @@ class BotState:
         return self.save()
 
     @_synchronized
-    def get_judged_bar(self, ticker: str) -> Optional[str]:
-        """Start time of the newest bar a completed signal check has judged."""
-        return self.state.get("judged_bars", {}).get(ticker)
+    def get_judged_bar(self, ticker: str, strategy: str) -> Optional[str]:
+        """Time of the newest bar a completed signal check of this strategy
+        (name and timeframe) has judged, or None."""
+        entry = self.state.get("judged_bars", {}).get(ticker)
+        if not isinstance(entry, dict) or entry.get("strategy") != strategy:
+            return None
+        return entry.get("bar")
 
     @_synchronized
-    def set_judged_bar(self, ticker: str, bar: str) -> None:
+    def set_judged_bar(self, ticker: str, strategy: str, bar: str) -> None:
         """Kept in memory; the next save() writes it."""
-        self.state.setdefault("judged_bars", {})[ticker] = bar
+        entry = {"strategy": strategy, "bar": bar}
+        self.state.setdefault("judged_bars", {})[ticker] = entry
+
+    @_synchronized
+    def set_held_since(self, ticker: str, when: str) -> None:
+        """The strategy sold and bought again while the position was kept."""
+        position = self.state.get("open_positions", {}).get(ticker)
+        if position is not None:
+            position["held_since"] = when
 
     def set_dashboard_pause(self, paused: bool):
         """Set the dashboard kill switch.

@@ -87,15 +87,16 @@ LATE_BAR_DELAYS = (30, 30, 60, 60)
 EXIT_RETRY_DELAYS = (120, 240, 480, 900)
 
 # Timeframe-aware signal check intervals
+# From the time a bar carries to its end. Weekly bars carry their last day.
 BAR_LENGTH = {
-    "1Week": timedelta(days=7),
+    "1Week": timedelta(days=1),
     "1Day": timedelta(days=1),
     "1Hour": timedelta(hours=1),
     "15Min": timedelta(minutes=15),
 }
 
 # Most bars judged afterwards when no check ran for a long time.
-MAX_MISSED_BARS = 100
+MAX_MISSED_BARS = 500
 
 TIMEFRAME_CHECK_INTERVALS = {
     "1Day": None,  # Handled by morning_check_done flag
@@ -673,8 +674,27 @@ def _evaluate_runtime_signal(strategy_config, market_data, df, generate_signal):
     return expanded, generate_signal(expanded, history_start_known=False)
 
 
+def _strategy_key(strat_cfg) -> str:
+    return f"{strat_cfg.strategy.name}/{strat_cfg.timeframe}"
+
+
+def _missed_bars(strat_cfg, df, bot_state):
+    """Bars between the last one this strategy judged and the newest one."""
+    judged = bot_state.get_judged_bar(strat_cfg.ticker, _strategy_key(strat_cfg))
+    if not isinstance(judged, str):
+        return df.index[:0]  # first check of this strategy
+    return df.index[(df.index > pd.Timestamp(judged)) & (df.index < df.index[-1])]
+
+
 def _judge_missed_bars(
-    strat_cfg, market_data, df, engine, generate_signal, bot_state
+    strat_cfg,
+    market_data,
+    df,
+    engine,
+    generate_signal,
+    bot_state,
+    notifier,
+    last_attempt: bool = False,
 ) -> Optional[dict]:
     """Judge the bars that ended while no check could run, oldest first.
 
@@ -682,29 +702,43 @@ def _judge_missed_bars(
     never judged, the position stayed open until the next complete trade, which
     can take months. Returns such an exit, unless the strategy bought again
     after it, or a failed result. A missed BUY is not made up for."""
-    ticker, judged = strat_cfg.ticker, bot_state.get_judged_bar(strat_cfg.ticker)
-    if not isinstance(judged, str):
-        return None  # first check of this ticker
-    missed = df.index[(df.index > pd.Timestamp(judged)) & (df.index < df.index[-1])]
-    missed = missed[-MAX_MISSED_BARS:]
+    ticker = strat_cfg.ticker
+    missed = _missed_bars(strat_cfg, df, bot_state)
     if missed.empty:
         return None
 
-    logger.warning(
-        f"{ticker}: {len(missed)} bar(s) since {judged} were not judged, "
-        f"judging them now"
-    )
+    logger.warning(f"{ticker}: judging {len(missed)} bar(s) that were missed")
+    position = bot_state.get_open_positions().get(ticker)
+    if position and len(missed) > MAX_MISSED_BARS:
+        notifier.send_error_alert(
+            f"⚠️ {ticker}: {len(missed)} price bars were missed while the bot was "
+            f"off. Only the last {MAX_MISSED_BARS} are checked for an exit signal. "
+            f"Check whether the position should still be open."
+        )
+    missed = missed[-MAX_MISSED_BARS:]
     lookback = _signal_lookback(strat_cfg, 200)
     history = market_data.get_latest_bars(
         ticker=ticker,
         timeframe=strat_cfg.timeframe,
         lookback_bars=lookback + len(missed),
     )
+    length = BAR_LENGTH[strat_cfg.timeframe]
+    opened_at = pd.Timestamp((position or {}).get("opened_at") or 0)
+    if opened_at.tzinfo is None:
+        opened_at = opened_at.tz_localize(ET)
+    weekly = strat_cfg.strategy.name == "greenblatt_weekly"
+    if weekly and position:
+        # Without the bar of its peak the engine compares old closes with the
+        # highest price of today.
+        state, held = engine.get_state(), history.index[history.index + length > opened_at]
+        if state["in_position"] and state["peak_bar_ts"] is None and len(held):
+            engine.restore_state({**state, "peak_bar_ts": str(held[0])})
+
     exit_ = None
     min_hold_checker = engine.min_hold_checker
     try:
         for bar in missed:
-            if strat_cfg.strategy.name == "greenblatt_weekly":
+            if weekly:
                 weeks = strat_cfg.strategy.parameters.get("min_hold_bars", 52)
                 engine.min_hold_checker = lambda t=bar: bot_state.is_min_hold_met(
                     ticker, weeks, as_of=t + timedelta(days=7)
@@ -714,10 +748,14 @@ def _judge_missed_bars(
                 strat_cfg, market_data, window, generate_signal
             )
             if result.get("failed") is True:
-                return result
-            if result["signal"] == "BUY":
+                if not last_attempt:
+                    return result
+                # It must not keep the newest bar from being judged.
+                logger.error(f"{ticker}: bar of {bar} left out: {result['reason']}")
+            elif result["signal"] == "BUY" and exit_:
                 exit_ = None
-            elif result["signal"] == "SELL":
+                bot_state.set_held_since(ticker, (bar + length).isoformat())
+            elif result["signal"] == "SELL" and position and bar + length > opened_at:
                 exit_ = {
                     **result,
                     "reason": f"{result['reason']} (bar of {bar:%Y-%m-%d %H:%M}, "
@@ -725,7 +763,10 @@ def _judge_missed_bars(
                 }
     finally:
         engine.min_hold_checker = min_hold_checker
-    return exit_ if _is_held(ticker, bot_state) else None
+    if exit_ is None:
+        # A missed BUY was not carried out, so the engine is not in a position.
+        _sync_engines_with_ledger({ticker: engine}, bot_state, save=False)
+    return exit_
 
 
 def _holding_limit_reached(strat_cfg, df, bot_state) -> Optional[str]:
@@ -737,12 +778,13 @@ def _holding_limit_reached(strat_cfg, df, bot_state) -> Optional[str]:
     ledger = bot_state.get_open_positions()
     if strat_cfg.strategy.name != "rsi_mean_reversion" or not isinstance(ledger, dict):
         return None
-    opened_at = (ledger.get(strat_cfg.ticker) or {}).get("opened_at")
-    if not opened_at:
+    position = ledger.get(strat_cfg.ticker) or {}
+    since = position.get("held_since") or position.get("opened_at")
+    if not since:
         return None
     limit = strat_cfg.strategy.parameters.get("max_holding_days", 40)
     ends = df.index + BAR_LENGTH[strat_cfg.timeframe]
-    held = int((ends > pd.Timestamp(opened_at)).sum())
+    held = int((ends > pd.Timestamp(since)).sum())
     return f"Max hold {limit}d (held {held} bars)" if held >= limit else None
 
 
@@ -1262,7 +1304,10 @@ def _check_signal_for_strategy(
                     f"Likely stock split/reverse split.\n"
                     f"Signal check skipped today for safety."
                 )
-                bot_state.set_judged_bar(strat_cfg.ticker, str(df.index[-1]))
+                if _missed_bars(strat_cfg, df, bot_state).empty:
+                    bot_state.set_judged_bar(
+                        strat_cfg.ticker, _strategy_key(strat_cfg), str(df.index[-1])
+                    )
                 _mark_periodic_check_done(
                     strat_cfg, now_et, morning_checks_done, bot_state, notifier
                 )
@@ -1289,8 +1334,16 @@ def _check_signal_for_strategy(
             )
 
         try:
+            failures = retry.failures if retry is not None else 0
             missed = _judge_missed_bars(
-                strat_cfg, market_data, df, engine, generate_with_timeout, bot_state
+                strat_cfg,
+                market_data,
+                df,
+                engine,
+                generate_with_timeout,
+                bot_state,
+                notifier,
+                last_attempt=_next_check_attempt(strat_cfg, now_et, failures) is None,
             )
             if missed and missed.get("failed") is True:
                 signal_result = missed
@@ -1304,6 +1357,16 @@ def _check_signal_for_strategy(
                 )
                 if missed and not decided:
                     signal_result, decided = missed, True
+                elif missed and signal_result["signal"] == "BUY":
+                    # Sold and bought again: the position is already there.
+                    end = df.index[-1] + BAR_LENGTH[strat_cfg.timeframe]
+                    bot_state.set_held_since(strat_cfg.ticker, end.isoformat())
+                    signal_result = {
+                        **signal_result,
+                        "signal": "HOLD",
+                        "reason": f"Position kept: {missed['reason']}, then "
+                        f"{signal_result['reason']}",
+                    }
                 limit = _holding_limit_reached(strat_cfg, df, bot_state)
                 if limit and not decided:
                     signal_result = {**signal_result, "signal": "SELL", "reason": limit}
@@ -1608,7 +1671,9 @@ def _check_signal_for_strategy(
         bot_state,
         save=False,
     )
-    bot_state.set_judged_bar(strat_cfg.ticker, str(df.index[-1]))
+    bot_state.set_judged_bar(
+        strat_cfg.ticker, _strategy_key(strat_cfg), str(df.index[-1])
+    )
     bot_state.save_engine_state(
         strat_cfg.ticker, signal_engine_map[strat_cfg.ticker].get_state()
     )

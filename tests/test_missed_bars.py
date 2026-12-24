@@ -7,10 +7,14 @@ was gone: on real prices the position was then held for months, or never sold.
 
 from datetime import timedelta
 
+from unittest.mock import Mock
+
 import numpy as np
 import pandas as pd
 import pytest
 
+import alphalive.main as main_module
+from alphalive.state import BotState
 from alphalive.strategy.signal_engine import SignalEngine
 from tests.test_signal_check_retry import ET, OPEN, Rig
 from tests.test_signal_history import _config
@@ -24,6 +28,8 @@ class Days:
 
     def __init__(self, sample, tmp_path, signals=None, held=True, **config):
         self.rig = Rig(sample, tmp_path, held=held, **config)
+        if held:
+            self.opened("2024-01-02 09:35")
         self.close = pd.Series(100.0, index=DAYS)
         self.seen = []
         signals = signals or {}
@@ -41,6 +47,10 @@ class Days:
 
         self.rig.market_data.get_latest_bars.side_effect = bars
         self.rig.engines[self.rig.ticker].generate_signal.side_effect = decide
+
+    def opened(self, when):
+        position = self.rig.state.state["open_positions"][self.rig.ticker]
+        position["opened_at"] = pd.Timestamp(when, tz=ET).isoformat()
 
     def frame(self, today):
         close = self.close[self.close.index < pd.Timestamp(today.date(), tz=ET)]
@@ -67,8 +77,6 @@ def test_exit_on_a_day_the_bot_was_off_is_made_up_for(sample_strategy_dict, tmp_
 
 
 def test_missed_bars_survive_a_restart(sample_strategy_dict, tmp_path):
-    from alphalive.state import BotState
-
     bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
     bot.morning(10)
     bot.rig.state = BotState(bot.rig.state.state_file)
@@ -144,18 +152,247 @@ def test_position_is_not_held_beyond_the_holding_limit(
     """The RSI strategy works out its position from a window of bars. When that
     window tells another story than the real entry, the holding limit was never
     applied to the position."""
-    bot = Days(sample_strategy_dict, tmp_path, held=False)
+    bot = Days(sample_strategy_dict, tmp_path)
     bot.rig.config = _config(
         "rsi_mean_reversion", {"period": 14, "max_holding_days": 120}
     )
-    bot.rig.state.record_position_open(bot.rig.ticker, 10, 100.0)
     newest = DAYS.get_loc(pd.Timestamp("2024-01-09", tz=ET))
     # Bought at the open after the signal bar: that day is the first bar held.
-    entry = DAYS[newest - bars_held + 1] + timedelta(hours=9, minutes=35)
-    bot.rig.state.state["open_positions"][bot.rig.ticker]["opened_at"] = (
-        entry.isoformat()
-    )
+    bot.opened(f"{DAYS[newest - bars_held + 1]:%Y-%m-%d} 09:35")
     assert bot.morning(10) == sells
+
+
+def test_exit_from_before_the_purchase_is_ignored(sample_strategy_dict, tmp_path):
+    """Bought by hand on the 12th: the sell signal of the 10th is not about it.
+    The bar of the 12th itself is."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL", "01-11": "SELL"})
+    bot.morning(10)
+    bot.opened("2024-01-12 09:35")
+    assert bot.morning(16) == 0
+    assert bot.seen == ["01-09", "01-10", "01-11", "01-12", "01-15"]
+
+
+def test_exit_on_the_day_of_the_purchase_counts(sample_strategy_dict, tmp_path):
+    bot = Days(sample_strategy_dict, tmp_path, {"01-11": "SELL"})
+    bot.morning(10)
+    bot.opened("2024-01-11 09:35")
+    assert bot.morning(16) == 1
+
+
+def test_other_strategy_for_the_ticker_starts_anew(sample_strategy_dict, tmp_path):
+    """The bars were judged by the old strategy; the new one missed none."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
+    bot.morning(10)
+    bot.rig.config = _config("rsi_mean_reversion", {})
+    assert bot.morning(12) == 0
+    assert bot.seen == ["01-09", "01-11"]
+
+
+def test_position_sold_and_bought_again_meanwhile_is_kept(
+    sample_strategy_dict, tmp_path
+):
+    """The engine was flat after the missed exit, so the newest bar said BUY and
+    more shares were bought on top. AlphaLab is simply in the position again."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL", "01-11": "BUY"})
+    bot.rig.outcomes = []
+    bot.morning(10)
+    assert bot.morning(12) == 0
+    position = bot.rig.state.get_open_positions()[bot.rig.ticker]
+    assert position["qty"] == 10
+    assert position["held_since"].startswith("2024-01-12")
+    # The holding limit counts from the new entry.
+    limited = _config("rsi_mean_reversion", {"max_holding_days": 1})
+    df = bot.frame(OPEN.replace(day=12))
+    assert main_module._holding_limit_reached(limited, df, bot.rig.state) is None
+    df = bot.frame(OPEN.replace(day=13))
+    assert main_module._holding_limit_reached(limited, df, bot.rig.state)
+
+
+def test_new_entry_among_missed_bars_restarts_the_holding_limit(
+    sample_strategy_dict, tmp_path
+):
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL", "01-11": "BUY"})
+    bot.morning(10)
+    assert bot.morning(16) == 0
+    position = bot.rig.state.get_open_positions()[bot.rig.ticker]
+    assert position["held_since"].startswith("2024-01-12")
+
+
+def test_missed_entry_does_not_hide_the_newest_one(sample_strategy_dict, tmp_path):
+    """A strategy that keeps its own state was "long" after the missed BUY."""
+    bot = Days(sample_strategy_dict, tmp_path, held=False)
+    engine = bot.rig.engines[bot.rig.ticker]
+    flat = []
+    engine.sync_position.side_effect = lambda held, **_: flat.append(not held)
+    judge = engine.generate_signal.side_effect
+
+    def decide(df, **kwargs):
+        day = f"{df.index[-1]:%m-%d}"
+        seen_flat = bool(flat) and flat[-1]
+        flat.clear()
+        result = judge(df, **kwargs)
+        buys = day == "01-10" or (day == "01-11" and seen_flat)
+        return {**result, "signal": "BUY"} if buys else result
+
+    engine.generate_signal.side_effect = decide
+    bot.morning(10)
+    assert bot.morning(12) == 1
+
+
+def test_missed_exit_survives_the_split_guard(sample_strategy_dict, tmp_path):
+    """A gap of more than 20% on the newest bar skips the check of the day. The
+    exit missed two days earlier was forgotten with it."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
+    bot.close[bot.close.index >= pd.Timestamp("2024-01-11", tz=ET)] = 70.0
+    bot.morning(10)
+    assert bot.morning(12) == 0
+    assert bot.morning(16) == 1
+
+
+def test_split_bar_itself_is_not_judged_later(sample_strategy_dict, tmp_path):
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
+    bot.close[bot.close.index >= pd.Timestamp("2024-01-10", tz=ET)] = 70.0
+    bot.morning(10)
+    assert bot.morning(11) == 0
+    assert bot.morning(12) == 0
+    assert bot.seen == ["01-09", "01-11"]
+
+
+def test_missed_bar_that_always_fails_does_not_block_the_newest(
+    sample_strategy_dict, tmp_path
+):
+    broken = {"signal": "HOLD", "reason": "x", "confidence": 0.0, "failed": True}
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": broken, "01-11": "SELL"})
+    bot.morning(10)
+    bot.today = OPEN.replace(day=12)
+    bot.rig.done.clear()
+    for minute in range(25):
+        bot.rig.tick(bot.today + timedelta(minutes=minute))
+    assert bot.rig.orders_sent == 1
+    assert bot.seen.count("01-10") == 5
+
+
+def test_only_so_many_missed_bars_are_judged(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main_module, "MAX_MISSED_BARS", 2)
+    bot = Days(sample_strategy_dict, tmp_path)
+    bot.morning(10)
+    bot.rig.notifier.send_error_alert.assert_not_called()
+    bot.morning(17)
+    assert bot.seen == ["01-09", "01-12", "01-15", "01-16"]
+    (alert,) = bot.rig.notifier.send_error_alert.call_args_list
+    assert "4 price bars" in alert[0][0] and "last 2" in alert[0][0]
+
+
+def test_missed_bars_are_judged_on_the_history_of_their_day(
+    sample_strategy_dict, tmp_path
+):
+    """As many bars as on time, ending with the bar in question."""
+    bot = Days(sample_strategy_dict, tmp_path)
+    lengths = []
+    engine = bot.rig.engines[bot.rig.ticker]
+    judge = engine.generate_signal.side_effect
+
+    def decide(df, **kwargs):
+        lengths.append(len(df))
+        return judge(df, **kwargs)
+
+    engine.generate_signal.side_effect = decide
+    for day in (10, 16):
+        bot.morning(day)
+    assert bot.seen == ["01-09", "01-10", "01-11", "01-12", "01-15"]
+    assert len(set(lengths)) == 1
+
+
+@pytest.mark.parametrize(
+    "newest", [{"warmup_complete": False}, {"signal": "SELL", "reason": "own"}]
+)
+def test_missed_exit_does_not_replace_a_result(sample_strategy_dict, tmp_path, newest):
+    result = {"signal": "HOLD", "reason": "y", "confidence": 0.0, **newest}
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL", "01-11": result})
+    bot.morning(10)
+    sells = newest.get("signal") == "SELL"
+    assert bot.morning(12) == int(sells)
+    if sells:
+        sold = bot.rig.orders.execute_signal.call_args.kwargs["signal"]
+        assert sold["reason"] == "own"
+
+
+def test_weekly_hold_and_peak_are_those_of_the_missed_week(tmp_path):
+    """Bought at 100, bot off for six weeks, price now 131. The close of the first
+    missed week (101) was compared with today's high and the winner was sold."""
+    weeks = pd.date_range("2021-01-01", "2024-04-12", freq="W-FRI", tz=ET)
+    close = pd.Series(100.0, index=weeks)
+    close.iloc[-6:] = [101.0, 104.0, 112.0, 120.0, 126.0, 131.0]
+    bars = pd.DataFrame(
+        {"open": close, "high": close, "low": close, "close": close, "volume": 1e6}
+    )
+    config = _config("greenblatt_weekly", {}, "1Week", bear_market_filter=False)
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    position = state.state["open_positions"]["AAPL"]
+    position["opened_at"] = "2024-02-20T09:35:00-05:00"
+    state.set_judged_bar("AAPL", "greenblatt_weekly/1Week", str(weeks[-7]))
+    engine = SignalEngine(config)
+    engine.sync_position(True, entry_price=100.0, peak_price=131.0)
+    engine.min_hold_checker = checker = Mock()
+    asked = []
+    judge = engine.generate_signal
+
+    def generate(window, **kwargs):
+        engine.min_hold_checker()
+        return judge(window, **kwargs)
+
+    state.is_min_hold_met = lambda t, weeks, as_of: asked.append(f"{as_of:%m-%d}")
+    market_data = Mock()
+    market_data.get_latest_bars.return_value = bars
+    args = (config, market_data, bars, engine, generate, state, Mock())
+    assert main_module._judge_missed_bars(*args) is None
+    assert asked == ["03-15", "03-22", "03-29", "04-05", "04-12"]
+    assert engine.min_hold_checker is checker
+    assert engine.get_state()["peak_price"] == 126.0
+
+
+@pytest.mark.parametrize(
+    "timeframe, freq, opened, held",
+    [
+        ("1Day", "B", "2024-01-05 09:35", 3),
+        ("1Hour", "h", "2024-01-09 20:00", 4),
+        ("15Min", "15min", "2024-01-09 23:00", 4),
+        ("1Week", "W-FRI", "2024-01-02 09:35", 1),
+    ],
+)
+def test_holding_limit_counts_bars_that_end_after_the_entry(
+    tmp_path, timeframe, freq, opened, held
+):
+    index = pd.date_range(end="2024-01-10", periods=60, freq=freq, tz=ET)
+    index = index[index < pd.Timestamp("2024-01-10", tz=ET)]
+    df = pd.DataFrame({"close": 100.0}, index=index)
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    position = state.state["open_positions"]["AAPL"]
+    position["opened_at"] = pd.Timestamp(opened, tz=ET).isoformat()
+
+    def reached(limit, name="rsi_mean_reversion"):
+        config = _config(name, {}, timeframe)
+        if limit:
+            config.strategy.parameters["max_holding_days"] = limit
+        return main_module._holding_limit_reached(config, df, state)
+
+    assert reached(held) and not reached(held + 1)
+    assert not reached(held, "bollinger_breakout")
+
+
+def test_holding_limit_defaults_to_forty_bars(tmp_path):
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    config = _config("rsi_mean_reversion", {})
+    config.strategy.parameters.pop("max_holding_days", None)
+    for bars, reached in ((39, False), (40, True)):
+        index = pd.bdate_range("2030-01-01", periods=bars, tz=ET)
+        df = pd.DataFrame({"close": 100.0}, index=index)
+        assert bool(main_module._holding_limit_reached(config, df, state)) is reached
 
 
 def test_trailing_stop_message_names_the_peak():
