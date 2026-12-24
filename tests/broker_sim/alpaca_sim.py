@@ -328,6 +328,11 @@ def make_handler(state: SimState):
             fault = self._fault(method, path)
             if fault and fault["mode"] == "delay":
                 time.sleep(fault["seconds"])
+            if fault and fault["mode"] == "refuse":
+                return self._send(
+                    fault["status"],
+                    {"code": fault["status"] * 100000, "message": fault["message"]},
+                )
             if fault and fault["mode"] == "error404":
                 return self._send(404, {"code": 40410000, "message": "order not found"})
             if fault and fault["mode"] == "error500":
@@ -514,6 +519,8 @@ def make_handler(state: SimState):
                             "path": b["path"],
                             "method": b.get("method", "POST"),
                             "mode": b["mode"],
+                            "status": int(b.get("status", 403)),
+                            "message": b.get("message", "refused"),
                             "count": int(b.get("count", 1)),
                             "seconds": float(b.get("seconds", 0)),
                         }

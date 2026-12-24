@@ -676,6 +676,12 @@ class AlpacaBroker(BaseBroker):
 
         except BrokerMutationBlocked:
             raise  # refused locally; never reached the broker
+        except AuthenticationError as e:
+            # Alpaca also answers 403 to orders it refuses (buying power, shares
+            # held by another order). Keep the status: without it a refusal
+            # looks like a lost response.
+            logger.error(f"{error_context}: {e}")
+            raise error_cls(f"{error_context}: {e}", status_code=e.status_code) from e
         except Exception as e:
             logger.error(f"{error_context}: {e}", exc_info=True)
             raise error_cls(f"{error_context}: {e}") from e
@@ -700,7 +706,9 @@ class AlpacaBroker(BaseBroker):
                 # straight past the APIError translation in the caller,
                 # since AuthenticationError isn't an APIError subclass.
                 logger.error(f"Authentication error (fatal): {e}")
-                raise AuthenticationError(f"Authentication failed: {e}")
+                raise AuthenticationError(
+                    f"Authentication failed: {e}", status_code=e.status_code
+                )
 
             if e.status_code == 429:
                 return RetryOutcome(

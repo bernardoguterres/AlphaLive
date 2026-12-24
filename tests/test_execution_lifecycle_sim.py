@@ -17,6 +17,7 @@ import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from threading import Event, get_ident
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pandas as pd
@@ -28,6 +29,7 @@ from alphalive.broker.alpaca_broker import AlpacaBroker
 from alphalive.execution.order_manager import OrderManager
 from alphalive.execution.risk_manager import GlobalRiskManager, RiskManager
 from alphalive.state import BotState, StateLockError
+from alphalive.utils import retry
 from alphalive.strategy_schema import StrategySchema
 from alphalive.utils import retry
 from tests.broker_sim.alpaca_sim import AlpacaSim
@@ -192,7 +194,7 @@ def drop_next_order_response(sim):
         method="POST",
         mode="accept_then_drop",
         count=1,
-        seconds=3,
+        seconds=1.5,
     )
 
 
@@ -254,6 +256,77 @@ def test_rejected_retry_does_not_disown_an_accepted_first_attempt(
     assert r["status"] == "success" and r["order_status"] == "submitted"
     assert [i["status"] for i in state.list_open_intents()] == ["submitted"]
     assert os.environ["TRADING_PAUSED"] == "false"
+
+
+def refuse_orders(sim, message, count=1, status=403):
+    ctl(
+        sim,
+        "fault",
+        path="/v2/orders",
+        method="POST",
+        mode="refuse",
+        status=status,
+        message=message,
+        count=count,
+    )
+
+
+@pytest.fixture
+def no_backoff(monkeypatch):
+    """Skip the retry waits without touching the simulator's own delays."""
+    waits = []
+    monkeypatch.setattr(retry, "time", SimpleNamespace(sleep=waits.append))
+    return waits
+
+
+def test_refused_close_is_sent_again_on_the_next_exit_check(sim, tmp_path, no_backoff):
+    """The adapter dropped the 403 status, so a refused stop-loss close was
+    quarantined as "outcome unknown" and not sent again for 15 minutes."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+
+    refuse_orders(sim, "insufficient qty available for order", count=3)
+    first = om.close_position("AAPL", "stop loss")
+    assert first["status"] == "error"
+    assert "insufficient qty available" in first["reason"]
+    assert state.list_open_intents() == []
+
+    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    sells = [o for o in sim.state.orders.values() if o["side"] == "sell"]
+    assert [float(o["qty"]) for o in sells] == [100.0]
+
+
+@pytest.mark.parametrize("path", ["close", "signal"])
+def test_sell_refused_for_a_moment_still_goes_out(sim, tmp_path, no_backoff, path):
+    """A just-cancelled order can hold the shares for a moment."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+
+    refuse_orders(sim, "insufficient qty available for order", count=2)
+    if path == "close":
+        assert om.close_position("AAPL", "stop loss")["status"] == "pending"
+    else:
+        assert submit(om, SELL)["status"] == "success"
+    assert no_backoff == [2, 4]
+    sells = [o for o in sim.state.orders.values() if o["side"] == "sell"]
+    assert len(sells) == 1
+
+
+def test_refused_buy_is_rejected_without_retries(sim, tmp_path):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.notifier = Mock()
+    refuse_orders(sim, "insufficient buying power", count=5)
+    r = submit(om, BUY)
+    assert r["status"] == "error" and "insufficient buying power" in r["reason"]
+    assert [i["status"] for i in state.list_all_intents()] == ["rejected"]
+    posts = [q for q in sim.state.requests if q["method"] == "POST"]
+    assert len([q for q in posts if q["path"] == "/v2/orders"]) == 1
+    alert = om.notifier.send_alert.call_args.args[0]
+    assert "insufficient buying power" in alert
 
 
 def test_duplicate_refusal_with_failed_lookup_is_quarantined(

@@ -429,6 +429,7 @@ class OrderManager:
                     ticker=ticker,
                     max_retries=3,
                     client_order_id=client_order_id,
+                    retry_refused=signal_action == "SELL",
                 )
             else:  # limit
                 limit_price = self._calculate_limit_price(
@@ -445,6 +446,7 @@ class OrderManager:
                     ticker=ticker,
                     max_retries=3,
                     client_order_id=client_order_id,
+                    retry_refused=signal_action == "SELL",
                 )
 
             accepted_order_id = result.id
@@ -1174,6 +1176,7 @@ class OrderManager:
         ticker: str,
         max_retries: int = 3,
         client_order_id: Optional[str] = None,
+        retry_refused: bool = False,
     ):
         """
         Place order with exponential backoff retry.
@@ -1181,7 +1184,8 @@ class OrderManager:
         Routes on HTTP status code (AlpacaAPIError.status_code, or
         OrderError.status_code when the broker has wrapped the original
         APIError - see AlpacaBroker._execute()), not error strings:
-        - 403 Forbidden          → no retry (insufficient buying power)
+        - 403 Forbidden          → refused (buying power, held shares); no retry
+                                   unless retry_refused
         - 409 Conflict           → duplicate client_order_id, no retry
         - 422 Unprocessable      → no retry; sub-case by message (market closed / bad symbol)
         - 429 Too Many Requests  → retry with 4s/8s/16s backoff
@@ -1199,6 +1203,8 @@ class OrderManager:
             max_retries: Maximum retry attempts.
             client_order_id: Idempotency key the order was placed with -
                 used to recover an order an earlier attempt created.
+            retry_refused: Retry a 403 before giving up. Set for sells: an
+                order cancelled a moment ago can still hold the shares.
 
         Returns:
             Order object from broker.
@@ -1251,16 +1257,25 @@ class OrderManager:
                     )
 
                 if status == 403:
-                    logger.error(
-                        f"ORDER REJECTED (403): Insufficient buying power for {ticker}"
-                    )
+                    if retry_refused and not is_last:
+                        wait_time = 2**attempt
+                        return RetryOutcome(
+                            RetryDecision.RETRY,
+                            delay_override=wait_time,
+                            log_message=(
+                                f"Sell refused for {ticker} (attempt "
+                                f"{attempt}/{max_retries}): {e}. "
+                                f"Retrying in {wait_time}s..."
+                            ),
+                        )
+                    logger.error(f"ORDER REJECTED (403) for {ticker}: {e}")
                     if self.notifier:
                         self.notifier.send_alert(
-                            f"❌ INSUFFICIENT BUYING POWER\n"
+                            f"❌ ORDER REFUSED BY BROKER\n"
                             f"Cannot place order for {ticker}.\n"
-                            f"Check Alpaca account equity and position sizing."
+                            f"Reason: {e}"
                         )
-                    raise ValueError("Insufficient buying power")
+                    raise ValueError(f"Insufficient buying power or shares: {e}")
 
                 if status == 409:
                     # Duplicate whose order could not be found: outcome
@@ -1947,6 +1962,7 @@ class OrderManager:
                 ticker=ticker,
                 max_retries=3,
                 client_order_id=client_order_id,
+                retry_refused=True,
             )
             self.risk.record_api_call("close_position")
 
