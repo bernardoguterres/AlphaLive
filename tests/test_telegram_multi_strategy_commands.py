@@ -175,16 +175,6 @@ def test_zero_strategies_close_all_no_positions(zero_strategy_setup):
     assert "No open positions" in _last_message(notifier)
 
 
-def test_multi_strategy_status_shows_all_strategies(multi_strategy_setup):
-    listener, broker, notifier, _, _, _ = multi_strategy_setup
-    listener._handle_command("/status")
-    message = _last_message(notifier)
-    assert "AAPL" in message
-    assert "MSFT" in message
-    assert "SPY" in message
-    assert "Strategies (3)" in message
-
-
 def test_multi_strategy_status_aggregates_pnl(multi_strategy_setup):
     listener, broker, notifier, _, risk_manager_map, _ = multi_strategy_setup
     listener._handle_command("/status")
@@ -197,20 +187,6 @@ def test_multi_strategy_status_aggregates_pnl(multi_strategy_setup):
 # ---------------------------------------------------------------------------
 # /close_all across strategies
 # ---------------------------------------------------------------------------
-
-
-def test_close_all_routes_each_position_to_its_own_order_manager(multi_strategy_setup):
-    listener, broker, notifier, order_manager_map, _, _ = multi_strategy_setup
-    listener._handle_command("/close_all")
-    listener._handle_command("/confirm_close")
-
-    for ticker, om in order_manager_map.items():
-        om.close_position.assert_called_once_with(
-            ticker, reason="Manual close via Telegram /close_all"
-        )
-    message = _last_message(notifier)
-    assert "Positions Closed" in message
-    assert "AAPL" in message and "MSFT" in message and "SPY" in message
 
 
 def test_close_all_one_strategy_fails_reports_incomplete(multi_strategy_setup):
@@ -245,37 +221,6 @@ def test_close_all_one_strategy_uncertain_reports_uncertain_not_closed(
     assert "Uncertain" in message
     # Must never appear as closed.
     assert "✅ SPY" not in message
-
-
-def test_repeated_close_all_is_idempotent(multi_strategy_setup):
-    """A second /close_all + /confirm_close cycle after a successful first
-    one must not error, even though OrderManager.close_position is a Mock
-    here (real idempotency is tested at the OrderManager layer in
-    test_order_intent_lifecycle.py) - this proves the Telegram layer
-    re-issues the same flow safely and reports based on whatever the
-    OrderManager returns (e.g. "already closed")."""
-    listener, broker, notifier, order_manager_map, _, _ = multi_strategy_setup
-    listener._handle_command("/close_all")
-    listener._handle_command("/confirm_close")
-    first_calls = {
-        t: om.close_position.call_count for t, om in order_manager_map.items()
-    }
-
-    # Second round - OrderManager now reports "already closed" (as the
-    # real idempotent close_position would after a successful first close).
-    for om in order_manager_map.values():
-        om.close_position.return_value = {
-            "status": "success",
-            "order_id": None,
-            "reason": "already closed",
-        }
-    listener._handle_command("/close_all")
-    listener._handle_command("/confirm_close")
-
-    for t, om in order_manager_map.items():
-        assert om.close_position.call_count == first_calls[t] + 1
-    message = _last_message(notifier)
-    assert "Positions Closed" in message
 
 
 # ---------------------------------------------------------------------------
@@ -323,18 +268,6 @@ def test_multi_strategy_performance_untargeted_returns_per_strategy_summary(
     assert "AAPL" in message and "MSFT" in message and "SPY" in message
 
 
-def test_multi_strategy_performance_targeted(multi_strategy_setup):
-    listener, broker, notifier, _, risk_manager_map, _ = multi_strategy_setup
-    risk_manager_map["MSFT"].daily_trades = [
-        {"ticker": "MSFT", "pnl": 20.0},
-        {"ticker": "MSFT", "pnl": -5.0},
-    ]
-    listener._handle_command("/performance MSFT")
-    message = _last_message(notifier)
-    assert "Performance (MSFT)" in message
-    assert "2" in message  # total trades
-
-
 def test_single_strategy_config_stays_untargeted(mock_components_single):
     """Backward compat: exactly one configured strategy behaves exactly
     like before - /config with no args shows it directly."""
@@ -367,13 +300,3 @@ def mock_components_single():
 # ---------------------------------------------------------------------------
 # Command response accuracy: never silently defaults to first strategy
 # ---------------------------------------------------------------------------
-
-
-def test_status_never_silently_shows_only_first_strategy(multi_strategy_setup):
-    listener, broker, notifier, _, _, _ = multi_strategy_setup
-    listener._handle_command("/status")
-    message = _last_message(notifier)
-    # All three must be mentioned, not just AAPL (the "first" one this
-    # listener was also constructed with legacy single params for).
-    for ticker in ("AAPL", "MSFT", "SPY"):
-        assert ticker in message

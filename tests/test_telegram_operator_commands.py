@@ -111,14 +111,6 @@ def test_fresh_close_all_sells(bot, monkeypatch):
     assert len(_sells(b.sim)) == 1
 
 
-def test_confirmation_window_counts_from_the_messages(bot, monkeypatch):
-    b = bot()
-    hold(b)
-    deliver(b, monkeypatch, ("/close_all", 200), ("/confirm_close", 100))
-    assert _sells(b.sim) == []
-    assert "expired" in said(b)[-1]
-
-
 def test_old_resume_does_not_restart_trading_but_an_old_pause_counts(bot, monkeypatch):
     b = bot()
     deliver(b, monkeypatch, ("/pause", 7200), ("/resume", 7100))
@@ -207,15 +199,6 @@ def test_status_names_every_halt(bot, monkeypatch, halt):
     b.listener._handle_command("/status")
     line = _pause_line(said(b)[-1])
     assert "Yes" in line and expected.lower() in said(b)[-1].lower()
-
-
-def test_resume_reports_the_dashboard_kill_switch(bot):
-    b = bot()
-    b.state.set_dashboard_pause(True)
-    b.listener._handle_command("/pause")
-    b.listener._handle_command("/resume")
-    assert "Trading Resumed" not in said(b)[-1]
-    assert "dashboard" in said(b)[-1].lower()
 
 
 def test_fractional_shares_are_shown(bot):

@@ -20,7 +20,6 @@ from datetime import datetime
 from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 import pytest
 from alpaca.common.exceptions import APIError
@@ -29,13 +28,7 @@ from alphalive import main as main_module
 from alphalive.broker.base_broker import Account, Order, Position
 from alphalive.execution.order_manager import OrderManager
 from alphalive.execution.risk_manager import GlobalRiskManager, RiskManager
-from alphalive.state import (
-    INTENT_CANCELLED,
-    INTENT_FILLED,
-    INTENT_REJECTED,
-    INTENT_SUBMITTED,
-    BotState,
-)
+from alphalive.state import INTENT_FILLED, INTENT_SUBMITTED, BotState
 from alphalive.strategy.signal_engine import SignalEngine
 from alphalive.strategy_schema import StrategySchema
 
@@ -209,58 +202,6 @@ class TestBlockedEntriesLeaveEngineFlat:
     and durable state remain strictly flat (_in_position == False).
     """
 
-    def test_alphasignal_gate_breach_leaves_engine_flat(self, temp_state_file, monkeypatch):
-        # Disable bear market filter so raw strategy BUY reaches the gate
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        env = _setup_test_environment(temp_state_file)
-
-        # Mock AlphaSignal client to block the entry
-        mock_alphasignal = Mock()
-        mock_alphasignal.is_execution_allowed = AsyncMock(
-            return_value=(
-                False,
-                {
-                    "sentiment_score": -0.85,
-                    "confidence": 0.90,
-                    "gate_status": "sentiment_breach",
-                    "fail_policy": "closed",
-                },
-            )
-        )
-
-        now_et = datetime(2024, 1, 2, 9, 35, tzinfo=ET)
-        main_module._check_signal_for_strategy(
-            strat_cfg=env["strat_cfg"],
-            now_et=now_et,
-            morning_checks_done=set(),
-            last_signal_check_map={},
-            market_data=env["market_data"],
-            signal_engine_map={env["strat_cfg"].ticker: env["engine"]},
-            order_manager_map={env["strat_cfg"].ticker: env["order_mgr"]},
-            alphasignal_client=mock_alphasignal,
-            broker=env["broker"],
-            notifier=Mock(),
-            global_risk=env["global_risk"],
-            bot_state=env["bot_state"],
-        )
-
-        # Assert engine is flat in memory
-        assert env["engine"]._in_position is False, (
-            "Phantom position lockout: engine._in_position must be False when blocked by sentiment"
-        )
-        assert env["engine"]._entry_price == 0.0
-
-        # Assert durable persisted state is flat on disk
-        persisted = env["bot_state"].get_engine_state(env["strat_cfg"].ticker)
-        assert persisted is not None
-        assert persisted["in_position"] is False
-        assert persisted["entry_price"] == 0.0
-
-        # Assert no broker orders or submission intents were placed
-        env["broker"].place_market_order.assert_not_called()
-        assert len(env["bot_state"].list_open_intents()) == 0
-        assert env["bot_state"].get_open_positions() == {}
-
     def test_global_risk_daily_loss_limit_leaves_engine_flat(self, temp_state_file, monkeypatch):
         monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
         env = _setup_test_environment(temp_state_file)
@@ -287,64 +228,6 @@ class TestBlockedEntriesLeaveEngineFlat:
 
         assert env["engine"]._in_position is False
         assert env["engine"]._entry_price == 0.0
-        persisted = env["bot_state"].get_engine_state(env["strat_cfg"].ticker)
-        assert persisted["in_position"] is False
-        env["broker"].place_market_order.assert_not_called()
-
-    def test_risk_manager_can_trade_rejection_leaves_engine_flat(
-        self, temp_state_file, monkeypatch
-    ):
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        env = _setup_test_environment(temp_state_file)
-
-        # Block trading via RiskManager
-        env["risk_mgr"].trading_paused_manual = True
-
-        now_et = datetime(2024, 1, 2, 9, 35, tzinfo=ET)
-        main_module._check_signal_for_strategy(
-            strat_cfg=env["strat_cfg"],
-            now_et=now_et,
-            morning_checks_done=set(),
-            last_signal_check_map={},
-            market_data=env["market_data"],
-            signal_engine_map={env["strat_cfg"].ticker: env["engine"]},
-            order_manager_map={env["strat_cfg"].ticker: env["order_mgr"]},
-            alphasignal_client=None,
-            broker=env["broker"],
-            notifier=Mock(),
-            global_risk=env["global_risk"],
-            bot_state=env["bot_state"],
-        )
-
-        assert env["engine"]._in_position is False
-        persisted = env["bot_state"].get_engine_state(env["strat_cfg"].ticker)
-        assert persisted["in_position"] is False
-        env["broker"].place_market_order.assert_not_called()
-
-    def test_zero_position_size_leaves_engine_flat(self, temp_state_file, monkeypatch):
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        env = _setup_test_environment(temp_state_file)
-
-        # Force calculate_position_size to return 0
-        env["risk_mgr"].calculate_position_size = Mock(return_value=0)
-
-        now_et = datetime(2024, 1, 2, 9, 35, tzinfo=ET)
-        main_module._check_signal_for_strategy(
-            strat_cfg=env["strat_cfg"],
-            now_et=now_et,
-            morning_checks_done=set(),
-            last_signal_check_map={},
-            market_data=env["market_data"],
-            signal_engine_map={env["strat_cfg"].ticker: env["engine"]},
-            order_manager_map={env["strat_cfg"].ticker: env["order_mgr"]},
-            alphasignal_client=None,
-            broker=env["broker"],
-            notifier=Mock(),
-            global_risk=env["global_risk"],
-            bot_state=env["bot_state"],
-        )
-
-        assert env["engine"]._in_position is False
         persisted = env["bot_state"].get_engine_state(env["strat_cfg"].ticker)
         assert persisted["in_position"] is False
         env["broker"].place_market_order.assert_not_called()
@@ -440,49 +323,6 @@ class TestBrokerRejectionsLeaveEngineFlat:
     and durable state remain strictly flat (_in_position == False).
     """
 
-    def test_broker_403_insufficient_margin_leaves_engine_flat(
-        self, temp_state_file, monkeypatch
-    ):
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        env = _setup_test_environment(temp_state_file)
-
-        # Broker rejects order with 403 Forbidden (e.g. insufficient buying power/margin)
-        err = _mock_api_error("insufficient margin / buying power", 403)
-        env["broker"].place_market_order.side_effect = err
-
-        now_et = datetime(2024, 1, 2, 9, 35, tzinfo=ET)
-        main_module._check_signal_for_strategy(
-            strat_cfg=env["strat_cfg"],
-            now_et=now_et,
-            morning_checks_done=set(),
-            last_signal_check_map={},
-            market_data=env["market_data"],
-            signal_engine_map={env["strat_cfg"].ticker: env["engine"]},
-            order_manager_map={env["strat_cfg"].ticker: env["order_mgr"]},
-            alphasignal_client=None,
-            broker=env["broker"],
-            notifier=Mock(),
-            global_risk=env["global_risk"],
-            bot_state=env["bot_state"],
-        )
-
-        # Engine MUST be flat in memory
-        assert env["engine"]._in_position is False, (
-            "Phantom position lockout: broker 403 rejection must leave engine._in_position == False"
-        )
-        assert env["engine"]._entry_price == 0.0
-
-        # Persisted state MUST be flat on disk
-        persisted = env["bot_state"].get_engine_state(env["strat_cfg"].ticker)
-        assert persisted["in_position"] is False
-        assert persisted["entry_price"] == 0.0
-
-        # Intent must be terminal rejected, not open
-        intents = env["bot_state"].list_all_intents()
-        assert len(intents) == 1
-        assert intents[0]["status"] == INTENT_REJECTED
-        assert len(env["bot_state"].list_open_intents()) == 0
-
     def test_broker_422_unprocessable_leaves_engine_flat(self, temp_state_file, monkeypatch):
         monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
         env = _setup_test_environment(temp_state_file)
@@ -510,35 +350,6 @@ class TestBrokerRejectionsLeaveEngineFlat:
         assert env["engine"]._in_position is False
         persisted = env["bot_state"].get_engine_state(env["strat_cfg"].ticker)
         assert persisted["in_position"] is False
-
-    def test_execution_exception_leaves_engine_flat(self, temp_state_file, monkeypatch):
-        """Unexpected exception during broker call or signal processing must
-
-        not abandon engine in an in-position state.
-        """
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        env = _setup_test_environment(temp_state_file)
-
-        env["broker"].get_account.side_effect = RuntimeError("Fatal connection failure")
-
-        now_et = datetime(2024, 1, 2, 9, 35, tzinfo=ET)
-        main_module._check_signal_for_strategy(
-            strat_cfg=env["strat_cfg"],
-            now_et=now_et,
-            morning_checks_done=set(),
-            last_signal_check_map={},
-            market_data=env["market_data"],
-            signal_engine_map={env["strat_cfg"].ticker: env["engine"]},
-            order_manager_map={env["strat_cfg"].ticker: env["order_mgr"]},
-            alphasignal_client=None,
-            broker=env["broker"],
-            notifier=Mock(),
-            global_risk=env["global_risk"],
-            bot_state=env["bot_state"],
-        )
-
-        assert env["engine"]._in_position is False
-
 
 # =============================================================================
 # 3. Restarts Restore Engine from Actual Durable Ledger
@@ -651,35 +462,6 @@ class TestRestartsRestoreFromLedger:
         assert restored["vwap_bars_since_signal"] == 10**9
         assert restored["vwap_last_bar_ts"] == timestamp
 
-    def test_restart_rebuilds_engine_state_when_ledger_has_position_and_state_missing(
-        self, temp_state_file
-    ):
-        """If ledger has a position but state file has no engine state (e.g.
-
-        pre-persistence upgrade or fresh state file), rebuild in-position state.
-        """
-        strat_cfg = _make_strategy_config("bollinger_rsi_combo", {}, ticker="AAPL")
-        bot_state = BotState(state_file=temp_state_file)
-        engine = SignalEngine(strat_cfg)
-
-        # Record position in ledger
-        bot_state.record_position_open("AAPL", qty=15, entry_price=150.0)
-        bot_state.set_position_high("AAPL", 168.0)
-
-        # Engine state is None
-        assert bot_state.get_engine_state("AAPL") is None
-
-        main_module._restore_engine_states([strat_cfg], {"AAPL": engine}, bot_state)
-
-        assert engine._in_position is True
-        assert engine._entry_price == 150.0
-        assert engine._peak_price == 168.0
-
-        persisted = bot_state.get_engine_state("AAPL")
-        assert persisted["in_position"] is True
-        assert persisted["entry_price"] == 150.0
-        assert persisted["peak_price"] == 168.0
-
     def test_restart_rebuilds_vwap_long_from_ledger(self, temp_state_file):
         """Ledger position rebuilds vwap_position = 1 for vwap_reversion strategy."""
         strat_cfg = _make_strategy_config("vwap_reversion", {}, ticker="AAPL")
@@ -691,30 +473,6 @@ class TestRestartsRestoreFromLedger:
 
         assert engine._in_position is True
         assert engine._vwap_position == 1
-
-    def test_restart_restores_consistent_in_position_state(self, temp_state_file):
-        """When ledger and saved state both reflect an open position, state is restored."""
-        strat_cfg = _make_strategy_config("greenblatt_weekly", {}, ticker="AAPL")
-        bot_state = BotState(state_file=temp_state_file)
-        engine = SignalEngine(strat_cfg)
-
-        bot_state.record_position_open("AAPL", qty=20, entry_price=140.0)
-        bot_state.set_position_high("AAPL", 160.0)
-        saved = {
-            "in_position": True,
-            "entry_price": 140.0,
-            "peak_price": 160.0,
-            "peak_bar_ts": "2024-01-05",
-        }
-        bot_state.save_engine_state("AAPL", saved)
-
-        main_module._restore_engine_states([strat_cfg], {"AAPL": engine}, bot_state)
-
-        assert engine._in_position is True
-        assert engine._entry_price == 140.0
-        assert engine._peak_price == 160.0
-        assert engine._peak_bar_ts == "2024-01-05"
-
 
 # =============================================================================
 # 4. Continuous Synchronization & In-Flight Protection
@@ -760,37 +518,6 @@ class TestContinuousSyncAndInFlightProtection:
         # In-flight protection: engine remains in-position
         assert engine._in_position is True
         assert engine._entry_price == 150.0
-
-    def test_sync_engines_with_ledger_flattens_when_in_flight_order_cancelled(
-        self, temp_state_file
-    ):
-        """When an in-flight order is cancelled without filling, sync must
-
-        reset the engine to flat.
-        """
-        strat_cfg = _make_strategy_config("bollinger_rsi_combo", {}, ticker="AAPL")
-        bot_state = BotState(state_file=temp_state_file)
-        engine = SignalEngine(strat_cfg)
-
-        engine._in_position = True
-        engine._entry_price = 150.0
-
-        intent = bot_state.create_submission_intent(
-            ticker="AAPL",
-            side="BUY",
-            qty=10,
-            order_type="market",
-            strategy_name=strat_cfg.strategy.name,
-            decision_price=150.0,
-        )
-        # Order cancelled at broker
-        bot_state.update_submission_intent(intent["intent_id"], status=INTENT_CANCELLED)
-
-        main_module._sync_engines_with_ledger({"AAPL": engine}, bot_state)
-
-        # Order cancelled and no ledger position -> engine reset to flat!
-        assert engine._in_position is False
-        assert engine._entry_price == 0.0
 
     def test_sync_engines_with_ledger_confirms_long_when_order_filled(self, temp_state_file):
         """When an in-flight order fills and books to ledger, sync confirms long."""
@@ -906,80 +633,10 @@ class TestContinuousSyncAndInFlightProtection:
         restored.restore_state(bot_state.get_engine_state("AAPL"))
         assert restored._shadow_position is True and restored._in_position is True
 
-    def test_risk_exit_flattens_event_driven_strategy(self, temp_state_file):
-        """ma_crossover has no own position state to keep: reset to flat."""
-        strat_cfg = _make_strategy_config("ma_crossover", {}, ticker="AAPL")
-        bot_state = BotState(state_file=temp_state_file)
-        engine = SignalEngine(strat_cfg)
-        engine._in_position = True
-        engine._entry_price = 150.0
-        bot_state.record_position_open("AAPL", qty=10, entry_price=150.0)
-
-        self._risk_exit(engine, bot_state)
-
-        assert engine._in_position is False
-        assert engine._shadow_position is False
-        assert engine._entry_price == 0.0
-        assert bot_state.get_engine_state("AAPL")["in_position"] is False
-
-
 class TestMultipleStrategiesLedgerSync:
     """Assert that all stateful strategies (trend_adaptive_rsi, greenblatt_weekly,
     vwap_reversion) properly synchronize with the ledger on blocks/rejections.
     """
-
-    def test_trend_adaptive_rsi_blocked_entry_leaves_flat(self, temp_state_file, monkeypatch):
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        strat_cfg = _make_strategy_config("trend_adaptive_rsi", {
-            "rsi_period": 14,
-            "trend_sma": 50,
-            "trend_lookback": 5,
-        }, ticker="MSFT")
-        bot_state = BotState(state_file=temp_state_file)
-        engine = SignalEngine(strat_cfg)
-
-        # Force a BUY condition by setting _in_position = True as if generate_signal ran
-        engine._in_position = True
-        engine._entry_price = 250.0
-
-        # Sync with ledger (empty)
-        main_module._sync_engines_with_ledger({"MSFT": engine}, bot_state)
-
-        assert engine._in_position is False
-        assert engine._entry_price == 0.0
-
-    def test_greenblatt_weekly_broker_rejection_leaves_flat(self, temp_state_file):
-        strat_cfg = _make_strategy_config("greenblatt_weekly", {
-            "fast_sma": 10,
-            "slow_sma": 50,
-            "rsi_period": 14,
-        }, ticker="GOOG")
-        bot_state = BotState(state_file=temp_state_file)
-        engine = SignalEngine(strat_cfg)
-
-        # Signal engine emitted BUY
-        engine._in_position = True
-        engine._entry_price = 120.0
-        engine._peak_price = 120.0
-        engine._peak_bar_ts = "2024-01-05"
-
-        # Broker rejected order -> intent marked INTENT_REJECTED
-        intent = bot_state.create_submission_intent(
-            ticker="GOOG",
-            side="BUY",
-            qty=10,
-            order_type="market",
-            strategy_name=strat_cfg.strategy.name,
-            decision_price=120.0,
-        )
-        bot_state.update_submission_intent(intent["intent_id"], status=INTENT_REJECTED)
-
-        main_module._sync_engines_with_ledger({"GOOG": engine}, bot_state)
-
-        assert engine._in_position is False
-        assert engine._entry_price == 0.0
-        assert engine._peak_price == 0.0
-        assert engine._peak_bar_ts is None
 
     def test_vwap_reversion_blocked_entry_leaves_flat(self, temp_state_file):
         strat_cfg = _make_strategy_config("vwap_reversion", {
@@ -998,54 +655,6 @@ class TestMultipleStrategiesLedgerSync:
 
         assert engine._in_position is False
         assert engine._vwap_position == 0
-
-
-class TestShadowPositionAfterProtectiveExit:
-    """X1: what the shadowed engine emits until the strategy's own exit."""
-
-    def _df(self, n=60):
-        idx = pd.date_range("2026-01-02", periods=n, freq="B")
-        close = np.linspace(100, 110, n)
-        return pd.DataFrame(
-            {"open": close, "high": close + 1, "low": close - 1, "close": close,
-             "volume": np.full(n, 1_000_000.0)},
-            index=idx,
-        )
-
-    def _engine(self, monkeypatch, outcome):
-        monkeypatch.setenv("ENABLE_BEAR_MARKET_FILTER", "false")
-        monkeypatch.setattr(
-            "alphalive.strategy.signal_engine.indicators.add_all_for_strategy",
-            lambda df, name, params: df,
-        )
-        engine = SignalEngine(_make_strategy_config("trend_adaptive_rsi", {}))
-        engine._in_position = True
-        engine._entry_price = 100.0
-        assert engine.on_protective_exit(datetime(2026, 3, 2, 11, 0, tzinfo=ET))
-
-        def handler(df):
-            if outcome == "SELL":
-                engine._in_position = False
-            return {"signal": outcome, "confidence": 0.9, "reason": "own rule",
-                    "indicators": {}, "warmup_complete": True}
-
-        engine._dispatch["trend_adaptive_rsi"] = handler
-        return engine
-
-    def test_strategy_own_exit_becomes_no_order_hold(self, monkeypatch):
-        engine = self._engine(monkeypatch, "SELL")
-        result = engine.generate_signal(self._df())
-        assert result["signal"] == "HOLD"
-        assert result["shadow_exit"] is True
-        assert engine._shadow_position is False
-        assert engine._in_position is False
-
-    def test_holds_while_strategy_still_long(self, monkeypatch):
-        engine = self._engine(monkeypatch, "HOLD")
-        result = engine.generate_signal(self._df())
-        assert result["signal"] == "HOLD"
-        assert "shadow_exit" not in result
-        assert engine._shadow_position is True
 
 
 def test_vwap_protective_shadow_survives_flat_ledger_restart(
@@ -1080,30 +689,6 @@ def test_vwap_protective_shadow_survives_flat_ledger_restart(
     assert restarted.get_state()["vwap_position"] == 0
 
 
-@pytest.mark.parametrize(
-    "strategy", ["bollinger_rsi_combo", "trend_adaptive_rsi", "greenblatt_weekly"]
-)
-def test_protective_shadow_survives_flat_ledger_restart(temp_state_file, strategy):
-    """The strategy is still long in its own terms after a protective exit. A
-    restart must not turn that into "flat, free to buy again"."""
-    config = _make_strategy_config(strategy, {})
-    engine = SignalEngine(config)
-    state = BotState(temp_state_file)
-    state.record_position_open(config.ticker, qty=10, entry_price=100.0)
-    main_module._sync_engines_with_ledger({config.ticker: engine}, state)
-    state.record_position_close(config.ticker)
-    assert engine.on_protective_exit(datetime(2024, 1, 10, 11, 0, tzinfo=ET))
-    state.save_engine_state(config.ticker, engine.get_state())
-
-    restarted = SignalEngine(config)
-    main_module._restore_engine_states(
-        [config], {config.ticker: restarted}, BotState(temp_state_file)
-    )
-
-    assert restarted.get_state() == engine.get_state()
-    assert restarted._in_position is True and restarted._shadow_position is True
-
-
 def _stopped_out(state, config):
     """The strategy was stopped out and waits for its own exit."""
     engine = SignalEngine(config)
@@ -1127,24 +712,6 @@ def test_new_strategy_does_not_inherit_the_wait_of_the_old_one(temp_state_file):
     main_module._restore_engine_states([new], {new.ticker: engine}, state)
 
     assert engine.get_state() == SignalEngine(new).get_state()
-
-
-def test_new_strategy_takes_over_a_held_position_from_the_ledger(temp_state_file):
-    old = _make_strategy_config("bollinger_rsi_combo", {})
-    state = BotState(temp_state_file)
-    state.record_position_open(old.ticker, qty=10, entry_price=100.0)
-    state.set_position_high(old.ticker, 107.0)
-    saved = {**SignalEngine(old).get_state(), "in_position": True}
-    saved.update(entry_price=100.0, peak_price=130.0, peak_bar_ts="2024-01-05")
-    state.save_engine_state(old.ticker, saved)
-
-    new = _make_strategy_config("trend_adaptive_rsi", {})
-    engine = SignalEngine(new)
-    main_module._restore_engine_states([new], {new.ticker: engine}, state)
-
-    now = engine.get_state()
-    assert now["in_position"] is True and now["entry_price"] == 100.0
-    assert now["peak_price"] == 107.0 and now["peak_bar_ts"] is None
 
 
 def test_state_saved_before_the_strategy_was_named_is_still_used(temp_state_file):

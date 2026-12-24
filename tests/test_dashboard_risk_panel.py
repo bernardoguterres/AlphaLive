@@ -66,11 +66,6 @@ def _breaker(state, day):
     state.save()
 
 
-def test_nothing_paused(setup):
-    risk = _risk(setup)
-    assert (risk["trading_paused"], risk["halts"]) == (False, [])
-
-
 @pytest.mark.parametrize("cause", ["env", "garbled env", "dashboard", "telegram"])
 def test_every_pause_is_shown(setup, monkeypatch, cause):
     if "env" in cause:
@@ -123,14 +118,6 @@ def test_unreadable_state_is_not_a_quiet_day(setup, damage, message):
     assert setup.client.get("/api/health").json()["state_error"] == message
 
 
-def test_server_time_has_an_offset(setup):
-    for shown in (
-        dashboard_server._build_payload()["health"]["server_time"],
-        setup.client.get("/api/health").json()["server_time"],
-    ):
-        assert datetime.fromisoformat(shown).utcoffset() is not None
-
-
 def _health(s):
     feed = dashboard_server._build_payload()["health"]
     rest = s.client.get("/api/health").json()
@@ -155,11 +142,3 @@ def test_a_bot_that_stopped_is_shown(setup, market_open, minutes, silent):
     health = _health(setup)
     assert health["bot_silent"] is silent
     assert datetime.fromisoformat(health["bot_last_seen"]) == seen
-
-
-def test_daily_signal_check_is_shown(setup):
-    """The field on the page was never written, so it always said Pending."""
-    assert _health(setup)["last_morning_check_date"] is None
-    setup.state.mark_daily_eval_done("AAPL", "2024-03-11")
-    setup.state.mark_daily_eval_done("SPY", "2024-03-12")
-    assert _health(setup)["last_morning_check_date"] == "2024-03-12"

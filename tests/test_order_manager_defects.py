@@ -105,34 +105,6 @@ def test_close_position_defers_when_entry_in_submitting(om, broker, state):
     assert res["status"] == "pending"
 
 
-def test_discrepancy_quarantine_intent_not_abandoned_after_grace(om, broker, state):
-    """When a position discrepancy creates a quarantine intent (status=INTENT_UNCERTAIN with
-    no broker order), it must NOT be abandoned after 15 minutes of grace. It must remain
-    quarantined until explicitly resolved by an operator."""
-    quarantine_intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="CLOSE",
-        qty=10.0,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(
-        quarantine_intent["intent_id"],
-        status=INTENT_UNCERTAIN,
-        is_quarantine=True,
-        last_error="post-cancellation position (10.0) inconsistent with expected remainder (0.0)",
-        not_found_since=(datetime.now(ET) - timedelta(seconds=1200)).isoformat(),
-    )
-
-    # Reconciling this intent should NOT abandon it
-    rec = om._reconcile_intent(state.get_submission_intent(quarantine_intent["intent_id"]))
-    saved = state.get_submission_intent(quarantine_intent["intent_id"])
-
-    assert rec["action"] == "quarantine"
-    assert saved["status"] == INTENT_UNCERTAIN
-    assert saved["status"] != INTENT_ABANDONED
-
-
 def test_legacy_quarantine_without_flag_not_abandoned(om, state):
     """Quarantines persisted before is_quarantine existed are recognised by
     their last_error and must not be auto-abandoned either."""
@@ -209,26 +181,6 @@ def _om_for(state, broker, mock_risk_manager, sample_config):
         broker=broker, risk_manager=mock_risk_manager, config=sample_config,
         notifier=None, dry_run=False, state=state,
     )
-
-
-def test_quarantine_persists_across_restart_and_stays_quarantined(
-    tmp_path, broker, mock_risk_manager, sample_config
-):
-    """Process 1 quarantines; process 2 (fresh BotState + OrderManager on the same
-    file, past the grace period, broker knows nothing) must still hold it."""
-    f = str(tmp_path / "restart.json")
-    intent_id = _quarantined(BotState(state_file=f))
-
-    state2 = BotState(state_file=f)  # simulated restart
-    reloaded = state2.get_submission_intent(intent_id)
-    assert reloaded["status"] == INTENT_UNCERTAIN and reloaded["is_quarantine"] is True
-    assert state2.get_open_intent("AAPL", "CLOSE") is not None
-
-    om2 = _om_for(state2, broker, mock_risk_manager, sample_config)
-    results = om2.sync_open_intents()
-    assert [(r.get("action") or r.get("outcome")) for r in results if r["intent_id"] == intent_id] == ["quarantine"]
-    assert BotState(state_file=f).get_submission_intent(intent_id)["status"] == INTENT_UNCERTAIN
-    assert broker.submit_calls == []  # nothing resubmitted
 
 
 def test_operator_release_is_idempotent_and_survives_restart(

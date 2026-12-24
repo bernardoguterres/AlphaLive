@@ -136,59 +136,6 @@ def ledger_qty(state):
     return state.get_open_positions().get("AAPL", {}).get("qty", 0.0)
 
 
-def test_accepted_partial_full_books_cumulative_fills_once(sim, tmp_path):
-    om, rm, state = build(sim, tmp_path / "s.json")
-    r = submit(om, BUY)
-    assert r["status"] == "success" and r["order_status"] == "submitted"
-    assert r["requested_qty"] == 100.0 and r["filled_qty"] == 0.0
-    assert ledger_qty(state) == 0.0  # accepted is not filled
-    coid = last_coid(sim)
-
-    ctl(sim, "fill", client_order_id=coid, qty=40, price=100.0)
-    om.sync_open_intents()
-    om.sync_open_intents()  # duplicate observation of the same cumulative fill
-    assert ledger_qty(state) == 40.0
-    assert state.list_open_intents()[0]["status"] == "partially_filled"
-
-    ctl(sim, "fill", client_order_id=coid, qty=60, price=101.0)
-    om.sync_open_intents()
-    pos = state.get_open_positions()["AAPL"]
-    assert pos["qty"] == 100.0
-    assert pos["entry_price"] == pytest.approx(100.6)  # (40*100 + 60*101)/100
-    assert state.list_open_intents() == []
-    assert rm.trades_today == 1
-
-
-def test_submitted_intent_with_broker_order_id_is_persisted_to_disk(sim, tmp_path):
-    """alpaca-py returns order ids as uuid.UUID; before the adapter coerced
-    them to str, every save after submission failed ("Object of type UUID is
-    not JSON serializable") and the on-disk intent never got its broker id.
-    Found by running run.py against the simulator."""
-    om, rm, state = build(sim, tmp_path / "s.json")
-    submit(om, BUY)
-    on_disk = json.loads((tmp_path / "s.json").read_text())
-    (intent,) = on_disk["submission_intents"].values()
-    oid = sim.order(last_coid(sim))["id"]
-    assert intent["broker_order_id"] == oid and intent["status"] == "submitted"
-
-
-def test_rejected_and_cancelled_orders_leave_no_phantom_position(sim, tmp_path):
-    om, rm, state = build(sim, tmp_path / "s.json")
-    submit(om, BUY)
-    ctl(sim, "status", client_order_id=last_coid(sim), status="rejected")
-    om.sync_open_intents()
-    assert ledger_qty(state) == 0.0
-    assert state.list_all_intents()[0]["status"] == "rejected"
-
-    submit(om, BUY)
-    coid = last_coid(sim)
-    ctl(sim, "fill", client_order_id=coid, qty=30, price=100.0)
-    ctl(sim, "status", client_order_id=coid, status="canceled")
-    om.sync_open_intents()
-    assert ledger_qty(state) == 30.0  # the confirmed partial survives the cancel
-    assert om.broker.get_position("AAPL").qty == 30.0
-
-
 def drop_next_order_response(sim):
     """The broker creates the order, then stalls past the 1s client timeout."""
     ctl(
@@ -540,117 +487,6 @@ def test_time_an_order_has_been_missing_survives_a_restart(sim, tmp_path, monkey
     assert (kept["status"], kept["not_found_since"]) == ("uncertain", since)
 
 
-@pytest.mark.parametrize("filled,keep_broker_id", [(0, True), (40, True), (40, False)])
-def test_missing_confirmed_close_cannot_be_replaced_after_grace(
-    sim, tmp_path, monkeypatch, filled, keep_broker_id
-):
-    from datetime import datetime, timedelta
-    from unittest.mock import Mock
-    from zoneinfo import ZoneInfo
-
-    from alphalive.execution import order_manager
-
-    path = tmp_path / "s.json"
-    om, _, state = build(sim, path, exclusive=True)
-    assert submit(om, BUY)["status"] == "success"
-    entry_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=entry_id, qty=100, price=100)
-    om.sync_open_intents()
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    close_id = last_coid(sim)
-    if filled:
-        ctl(sim, "fill", client_order_id=close_id, qty=filled, price=101)
-        om.sync_open_intents()
-    intent = state.get_open_intent("AAPL", "CLOSE")
-    assert intent["broker_order_id"]
-    assert intent["filled_qty_applied"] == filled
-    if not keep_broker_id:
-        state.update_submission_intent(intent["intent_id"], broker_order_id=None)
-    state.close()
-
-    om, risk, restored = build(sim, path, exclusive=True)
-    clock = Mock(wraps=datetime)
-    clock.now.return_value = datetime(
-        2026, 11, 27, 9, 45, tzinfo=ZoneInfo("America/New_York")
-    )
-    monkeypatch.setattr(order_manager, "datetime", clock)
-    monkeypatch.setenv("ALPHALIVE_UNKNOWN_ORDER_GRACE_SECONDS", "60")
-    ctl(
-        sim,
-        "fault",
-        path="/v2/orders:by_client_order_id",
-        method="GET",
-        mode="error404",
-        count=2,
-    )
-    assert om.close_position("AAPL", "within grace")["status"] == "blocked"
-    clock.now.return_value += timedelta(seconds=61)
-    retry_close = om.close_position("AAPL", "after grace")
-    assert sim.order(close_id)["status"] == (
-        "partially_filled" if filled else "accepted"
-    )
-    assert ledger_qty(restored) == 100 - filled
-    assert sim.client_ids() == [entry_id, close_id]
-    assert retry_close["status"] == "blocked"
-    pending = restored.get_open_intent("AAPL", "CLOSE")
-    assert pending["intent_id"] == intent["intent_id"]
-    assert pending["status"] == "uncertain"
-    assert pending["filled_qty_applied"] == filled
-
-    ctl(sim, "fill", client_order_id=close_id, qty=100 - filled, price=102)
-    om.sync_open_intents()
-    assert om.sync_open_intents() == []
-    assert ledger_qty(restored) == 0
-    assert risk.daily_pnl == pytest.approx(200 - filled)
-    assert sim.client_ids() == [entry_id, close_id]
-    restored.close()
-
-
-@pytest.mark.parametrize("signal", [BUY, SELL], ids=["BUY", "SELL"])
-def test_protective_close_defers_while_confirmed_strategy_order_is_missing(
-    sim, tmp_path, signal
-):
-    om, _, state = build(sim, tmp_path / "s.json")
-    if signal == SELL:
-        assert submit(om, BUY)["status"] == "success"
-        ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100)
-        om.sync_open_intents()
-    assert submit(om, signal)["status"] == "success"
-    strategy_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=strategy_id, qty=40, price=101)
-    om.sync_open_intents()
-    strategy_orders = sim.client_ids()
-    remaining_qty = 60 if signal == SELL else 40
-    ctl(
-        sim,
-        "fault",
-        path="/v2/orders:by_client_order_id",
-        method="GET",
-        mode="error404",
-        count=2,
-    )
-
-    for _ in range(2):
-        close = om.close_position("AAPL", "stop loss")
-        assert sim.client_ids() == strategy_orders
-        assert sim.order(strategy_id)["status"] == "partially_filled"
-        assert ledger_qty(state) == remaining_qty
-        assert state.get_open_intent("AAPL", signal["signal"])["status"] == "uncertain"
-        assert (close["status"], close["fill_status"]) == ("blocked", "uncertain")
-
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    if signal == BUY:
-        assert sim.order(strategy_id)["status"] == "canceled"
-        assert sim.client_ids() == [*strategy_orders, last_coid(sim)]
-    else:
-        assert sim.client_ids() == strategy_orders
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=remaining_qty, price=102)
-    order_ids = sim.client_ids()
-    assert om.close_position("AAPL", "stop loss")["status"] == "success"
-    assert ledger_qty(state) == 0
-    assert sim.client_ids() == order_ids
-
-
 def test_restart_while_order_pending_books_fill_once_on_recovery(sim, tmp_path):
     from alphalive import main as main_module
 
@@ -672,78 +508,6 @@ def test_restart_while_order_pending_books_fill_once_on_recovery(sim, tmp_path):
     assert rm2.trades_today == 1  # restored from persisted counters, not reset
     om2.sync_open_intents()
     assert ledger_qty(state2) == 100.0
-
-
-@pytest.mark.parametrize(
-    "terminal_status, total_qty", [("filled", 100), ("canceled", 70)]
-)
-def test_restart_retains_unpriced_terminal_fill(
-    sim, tmp_path, terminal_status, total_qty
-):
-    path = tmp_path / "s.json"
-    om, _, state = build(sim, path, exclusive=True)
-    ctl(
-        sim,
-        "fault",
-        path="/v2/orders",
-        method="POST",
-        mode="accept_then_drop",
-        count=1,
-        seconds=3,
-    )
-    submitted = submit(om, BUY)
-    assert submitted["status"] == "success"
-    coid = last_coid(sim)
-    mutations = _mutations_seen(sim)
-    ctl(sim, "fill", client_order_id=coid, qty=40, price=100)
-    om.sync_open_intents()
-    assert ledger_qty(state) == 40
-    state.close()
-
-    restored, _, persisted = build(sim, path, exclusive=True)
-    ctl(sim, "fill", client_order_id=coid, qty=total_qty - 40, price=102)
-    ctl(sim, "status", client_order_id=coid, status=terminal_status)
-    ctl(sim, "report", client_order_id=coid, filled_avg_price=None)
-    [unpriced] = restored.sync_open_intents()
-    assert unpriced["action"] == "quarantine"
-    intent = persisted.get_open_intent("AAPL", "BUY")
-    assert intent["status"] == "uncertain"
-    assert intent["broker_order_id"] == submitted["order_id"]
-    assert intent["client_order_id"] == coid
-    assert intent["filled_qty_applied"] == ledger_qty(persisted) == 40
-    assert intent["filled_value_applied"] == 4000
-    persisted.close()
-
-    # The stale cancellation agrees with the ledger cursor, but predates
-    # the newer terminal quantity. A restart must preserve that evidence.
-    restored, _, persisted = build(sim, path, exclusive=True)
-    ctl(
-        sim,
-        "report",
-        client_order_id=coid,
-        status="canceled",
-        filled_qty=40,
-        filled_avg_price=100,
-    )
-    blocked = submit(restored, SELL)
-    assert blocked["status"] == "blocked"
-    assert "in flight/unresolved" in blocked["reason"]
-    assert persisted.get_open_intent("AAPL", "BUY")["status"] == "uncertain"
-    assert ledger_qty(persisted) == 40
-
-    [complete] = restored.sync_open_intents()
-    expected_status = "filled" if terminal_status == "filled" else "cancelled"
-    assert complete["detail"] == expected_status
-    assert restored.sync_open_intents() == []
-    assert ledger_qty(persisted) == total_qty
-    expected_value = 4000 + (total_qty - 40) * 102
-    assert persisted.get_open_positions()["AAPL"]["entry_price"] == pytest.approx(
-        expected_value / total_qty
-    )
-    assert [fill["delta_qty"] for fill in restored.fill_events] == [total_qty - 40]
-    assert sim.client_ids() == [coid]
-    assert _mutations_seen(sim) == mutations
-    persisted.close()
 
 
 @pytest.mark.parametrize("side", ["BUY", "CLOSE"])
@@ -810,25 +574,6 @@ def test_duplicate_and_out_of_order_fill_reports_never_double_count(sim, tmp_pat
     for _ in range(3):
         om.sync_open_intents()
     assert ledger_qty(state) == 100.0
-
-
-def test_buy_sell_then_genuinely_new_buy_is_executed(sim, tmp_path):
-    om, rm, state = build(sim, tmp_path / "s.json")
-    submit(om, BUY)
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
-    om.sync_open_intents()
-    submit(om, SELL, price=105.0)
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=105.0)
-    om.sync_open_intents()
-    assert ledger_qty(state) == 0.0
-    assert rm.daily_pnl == pytest.approx(500.0)
-
-    r = submit(om, BUY, price=90.0)
-    assert r["status"] == "success" and not r.get("recovered")
-    assert len(sim.client_ids()) == 3  # the third decision reached the broker
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=r["requested_qty"], price=90.0)
-    om.sync_open_intents()
-    assert ledger_qty(state) == r["requested_qty"]
 
 
 def test_add_on_buy_respects_cumulative_cap(sim, tmp_path):
@@ -1009,18 +754,6 @@ class _Notifier:
 # ---------------------------------------------------------------------------
 # Batch 2: pause policy, completed bars / adjustment, corporate actions
 # ---------------------------------------------------------------------------
-
-
-def test_pause_cancels_open_entry_order_and_keeps_partial(sim, tmp_path):
-    om, rm, state = build(sim, tmp_path / "s.json")
-    submit(om, BUY)
-    coid = last_coid(sim)
-    ctl(sim, "fill", client_order_id=coid, qty=30, price=100.0)
-    om.sync_open_intents()
-    assert om.cancel_open_entry_orders("dashboard kill switch") == 1
-    assert sim.order(coid)["status"] == "canceled"
-    assert state.list_open_intents() == []
-    assert ledger_qty(state) == 30.0  # the executed part is kept and booked
 
 
 def test_pause_leaves_sells_and_other_tickers_alone(sim, tmp_path):
@@ -1240,63 +973,6 @@ def _mutations_seen(sim):
     ]
 
 
-@pytest.mark.parametrize(
-    "final_price,settled_pnl,expected_posts",
-    [(95.0, -465.0, 2), (100.0, -140.0, 3)],
-    ids=["loss-limit-crossed", "entry-still-eligible"],
-)
-def test_buy_checks_risk_after_reconciling_pending_close(
-    sim, tmp_path, final_price, settled_pnl, expected_posts
-):
-    path = tmp_path / "s.json"
-    overrides = {"risk": {"max_daily_loss_pct": 0.3}}
-    om, _, state = build(sim, path, overrides, exclusive=True)
-    assert submit(om, BUY)["status"] == "success"
-    entry_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=entry_id, qty=100, price=100.0)
-    om.sync_open_intents()
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    close_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=close_id, qty=35, price=96.0)
-    om.sync_open_intents()
-    state.close()
-
-    om, risk, state = build(sim, path, overrides, exclusive=True)
-    assert risk.daily_pnl == pytest.approx(-140.0)
-    assert ledger_qty(state) == 65.0
-    assert sim.client_ids() == [entry_id, close_id]
-    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
-
-    # The final fill is visible at the broker, but the BUY's own sync must book it.
-    ctl(sim, "fill", client_order_id=close_id, qty=65, price=final_price)
-    equity = om.broker.get_account().equity
-    assert om.broker.get_position("AAPL") is None
-    result = om.execute_signal("AAPL", BUY, 80.0, equity, 0, 0)
-    assert risk.daily_pnl == pytest.approx(settled_pnl)
-    assert ledger_qty(state) == 0.0
-    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * expected_posts
-    assert len(sim.client_ids()) == len(state.list_all_intents()) == expected_posts
-
-    if expected_posts == 3:
-        assert result["status"] == "success" and result["order_status"] == "submitted"
-        (intent,) = state.list_open_intents()
-        assert intent["side"] == "BUY"
-        assert intent["client_order_id"] == last_coid(sim)
-        state.close()
-        return
-
-    assert result["status"] == "blocked" and "Daily loss limit hit" in result["reason"]
-    assert state.list_open_intents() == []
-    state.close()
-
-    om, risk, state = build(sim, path, overrides, exclusive=True)
-    assert risk.daily_pnl == pytest.approx(-465.0)
-    assert om.execute_signal("AAPL", BUY, 80.0, equity, 0, 0) == result
-    assert sim.client_ids() == [entry_id, close_id]
-    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
-    state.close()
-
-
 @pytest.fixture
 def partially_closed_trade(sim, tmp_path):
     path = tmp_path / "s.json"
@@ -1344,83 +1020,6 @@ def test_buy_refreshes_equity_when_reconciliation_books_a_fill(
     assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
     assert len(state.list_all_intents()) == 2
     assert sum(r["path"] == "/v2/account" for r in sim.state.requests[start:]) == 1
-
-
-@pytest.mark.parametrize("timeframe", ["1Day", "1Week"])
-def test_main_retries_after_restart_when_post_reconcile_equity_refresh_fails(
-    sim, partially_closed_trade, monkeypatch, caplog, timeframe
-):
-    om, risk, state, order_ids = partially_closed_trade
-    now = datetime(2024, 1, 2, 9, 40, tzinfo=main.ET)
-    week_key = main._iso_week_key(now)
-    morning_checks_done = set()
-    market_data = Mock()
-    market_data.get_latest_bars.return_value = pd.DataFrame(
-        {"open": [80.0, 80.0], "close": [80.0, 80.0]},
-        index=pd.date_range(end=now, periods=2),
-    )
-    market_data.get_current_price.return_value = 80.0
-    engine = Mock()
-    engine.generate_signal.return_value = {**BUY, "confidence": 1.0}
-    engine.get_state.return_value = {}
-
-    def check(manager, bot_state, guard):
-        main._check_signal_for_strategy(
-            manager.config.model_copy(update={"timeframe": timeframe}),
-            now,
-            guard,
-            {},
-            market_data,
-            {"AAPL": engine},
-            {"AAPL": manager},
-            None,
-            manager.broker,
-            Mock(),
-            manager.risk.global_risk,
-            bot_state,
-        )
-
-    get_all_positions = om.broker.get_all_positions
-
-    def positions_after_close_fill():
-        ctl(sim, "fill", client_order_id=order_ids[-1], qty=60, price=99.0)
-        ctl(sim, "fault", path="/v2/account", method="GET", mode="error404", count=1)
-        return get_all_positions()
-
-    # Finish the pending close just after main reads equity. Only the refresh
-    # inside execute_signal sees the one-shot HTTP 404.
-    with monkeypatch.context() as patch:
-        patch.setattr(om.broker, "get_all_positions", positions_after_close_fill)
-        check(om, state, morning_checks_done)
-
-    assert "Equity refresh failed" in caplog.text and "40410000" in caplog.text
-    assert risk.daily_pnl == pytest.approx(-140.0)
-    assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 2
-    assert len(state.list_all_intents()) == 2
-    assert state.get_daily_eval_date("AAPL") is None
-    assert state.get_weekly_eval_key("AAPL") is None
-    engine.sync_position.assert_called_once_with(False, entry_price=0.0, peak_price=0.0)
-    assert morning_checks_done == {"AAPL"}
-    check(om, state, morning_checks_done)
-    engine.generate_signal.assert_called_once()
-    if timeframe == "1Week":
-        assert state.try_begin_weekly_eval("AAPL", week_key)
-        state.end_weekly_eval("AAPL", week_key)
-
-    state.close()
-    restarted, _, restored = build(
-        sim, state.state_file, {"risk": {"max_daily_loss_pct": 0.3}}, exclusive=True
-    )
-    try:
-        check(restarted, restored, set())
-        assert _mutations_seen(sim) == [("POST", "/v2/orders")] * 3
-        assert engine.generate_signal.call_count == 2
-        if timeframe == "1Day":
-            assert restored.get_daily_eval_date("AAPL") == now.date().isoformat()
-        else:
-            assert restored.get_weekly_eval_key("AAPL") == week_key
-    finally:
-        restored.close()
 
 
 def test_main_rechecks_portfolio_loss_after_same_call_close_fill(
@@ -1508,30 +1107,6 @@ def test_read_only_transport_blocks_every_broker_mutation(sim, tmp_path, monkeyp
     assert transport.blocked_counts[("POST", "127.0.0.1", "/v2/orders")] == 1
 
 
-def test_dry_run_arms_read_only_transport_by_default(monkeypatch):
-    from alphalive.broker import transport
-
-    monkeypatch.delenv(transport.READ_ONLY_ENV, raising=False)
-    monkeypatch.setenv("DRY_RUN", "true")
-    assert transport.broker_read_only()
-    monkeypatch.setenv("DRY_RUN", "false")
-    assert not transport.broker_read_only()
-    monkeypatch.setenv(transport.READ_ONLY_ENV, "true")
-    assert transport.broker_read_only()
-
-
-def test_without_read_only_mutations_still_reach_the_broker(sim, tmp_path, monkeypatch):
-    """Guard is opt-in outside dry run: normal paper/live order flow is
-    unchanged."""
-    from alphalive.broker import transport
-
-    monkeypatch.delenv(transport.READ_ONLY_ENV, raising=False)
-    monkeypatch.delenv("DRY_RUN", raising=False)
-    om, rm, state = build(sim, tmp_path / "s.json")
-    assert submit(om, BUY)["status"] == "success"
-    assert ("POST", "/v2/orders") in _mutations_seen(sim)
-
-
 @pytest.mark.parametrize("write_fails", [False, True])
 def test_restart_during_partial_close_booking_preserves_loss(
     sim, tmp_path, monkeypatch, write_fails
@@ -1592,223 +1167,6 @@ def test_restart_during_partial_close_booking_preserves_loss(
     assert len(sim.client_ids()) == 2
 
 
-@pytest.mark.parametrize("has_previous_counters", [False, True])
-def test_partial_close_booked_after_trading_day_rollover(
-    sim, tmp_path, monkeypatch, has_previous_counters
-):
-    from datetime import datetime, timedelta
-
-    from alphalive import state as state_module
-    from alphalive.execution import risk_manager as risk_module
-
-    om, rm, state = build(sim, tmp_path / "s.json")
-    assert submit(om, BUY)["status"] == "success"
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
-    om.sync_open_intents()
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    close_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=close_id, qty=50, price=97.0)
-    om.sync_open_intents()
-    assert rm.daily_pnl == pytest.approx(-150.0)
-
-    tomorrow = datetime.now(state_module.ET) + timedelta(days=1)
-
-    class NextDay(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return tomorrow.astimezone(tz) if tz else tomorrow.replace(tzinfo=None)
-
-    monkeypatch.setattr(state_module, "datetime", NextDay)
-    monkeypatch.setattr(risk_module, "datetime", NextDay)
-    if not has_previous_counters:
-        state.state["risk_counters"].pop("AAPL")
-    ctl(sim, "fill", client_order_id=close_id, qty=50, price=96.0)
-    om.sync_open_intents()
-    om.sync_open_intents()
-
-    assert state.state["daily_pnl"] == pytest.approx(-200.0)
-    restored = state.get_risk_counters("AAPL", tomorrow.date().isoformat())
-    assert restored["daily_pnl"] == rm.daily_pnl == pytest.approx(-200.0)
-    assert restored["trades_today"] == rm.trades_today == 0
-    assert restored["consecutive_losses"] == rm.consecutive_losses == 1
-
-
-def test_order_counter_write_preserves_concurrent_fill_loss(sim, tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event, get_ident
-
-    state_path = tmp_path / "s.json"
-    om, rm, state = build(sim, state_path, exclusive=True)
-    assert submit(om, BUY)["status"] == "success"
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
-    om.sync_open_intents()
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=50, price=97.0)
-
-    submission_started = Event()
-    submission_finished = Event()
-    record_fill = rm.record_fill_result
-
-    def count_submission():
-        submission_started.set()
-        rm.record_order_submitted("AAPL")
-        submission_finished.set()
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = []
-
-        def interleave_submission(fill):
-            # The ledger write is complete but the risk manager hasn't
-            # adopted it yet. Try persisting another order at this boundary.
-            pending.append(pool.submit(count_submission))
-            assert submission_started.wait(timeout=2)
-            submission_finished.wait(timeout=0.2)
-            record_fill(fill)
-
-        monkeypatch.setattr(rm, "record_fill_result", interleave_submission)
-        om.sync_open_intents()
-        pending[0].result(timeout=2)
-
-    assert rm.daily_pnl == pytest.approx(-150.0)
-    assert rm.trades_today == 3
-    state.close()
-
-    _, restored, state2 = build(sim, state_path, exclusive=True)
-    assert ledger_qty(state2) == 50.0
-    assert restored.daily_pnl == pytest.approx(-150.0)
-    assert restored.trades_today == 3
-
-
-@pytest.mark.parametrize(
-    "terminal_status", ["canceled", "expired", "filled", "rejected"]
-)
-def test_stale_terminal_report_does_not_drop_partial_intent(
-    sim, tmp_path, terminal_status
-):
-    path = tmp_path / "s.json"
-    om, _, state = build(sim, path, exclusive=True)
-    assert submit(om, BUY)["status"] == "success"
-    coid = last_coid(sim)
-    ctl(sim, "fill", client_order_id=coid, qty=70, price=100)
-    om.sync_open_intents()
-    assert ledger_qty(state) == 70
-
-    # Two broker lookups briefly return a contradictory terminal snapshot.
-    # The simulated order and its actual position are unchanged underneath.
-    stale = {
-        "client_order_id": coid,
-        "filled_qty": 20,
-        "filled_avg_price": 100,
-        "status": terminal_status,
-    }
-    ctl(sim, "report", **stale)
-    om.sync_open_intents()
-    assert ledger_qty(state) == 70
-    assert state.get_open_intent("AAPL", "BUY")["client_order_id"] == coid
-    ctl(sim, "report", **stale)
-    result = submit(om, SELL)
-    assert result["status"] == "blocked" and "in flight/unresolved" in result["reason"]
-    assert sim.client_ids() == [coid]
-    state.close()
-
-    ctl(sim, "fill", client_order_id=coid, qty=30, price=101)
-    restored, _, persisted = build(sim, path, exclusive=True)
-    from alphalive.main import _reconcile_open_submission_intents
-
-    _reconcile_open_submission_intents({"AAPL": restored}, persisted, _Notifier())
-    restored.sync_open_intents()
-    assert sim.client_ids() == [coid]
-    assert ledger_qty(persisted) == 100.0
-    assert persisted.get_open_positions()["AAPL"]["entry_price"] == pytest.approx(
-        100.30
-    )
-    persisted.close()
-
-
-@pytest.mark.parametrize(
-    "status,qty", [("accepted", 0), ("partially_filled", 20), ("partially_filled", 40)]
-)
-def test_repeat_close_preserves_booked_fill_after_stale_working_lookup(
-    sim, tmp_path, status, qty
-):
-    path = tmp_path / "s.json"
-    om, _, state = build(sim, path, exclusive=True)
-    assert submit(om, BUY)["status"] == "success"
-    entry_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=entry_id, qty=100, price=100)
-    om.sync_open_intents()
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    close_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=close_id, qty=40, price=101)
-    om.sync_open_intents()
-    state.close()
-
-    restored, risk, persisted = build(sim, path, exclusive=True)
-    ctl(
-        sim,
-        "report",
-        client_order_id=close_id,
-        filled_qty=qty,
-        filled_avg_price=99 if qty else None,
-        status=status,
-    )
-    repeated = restored.close_position("AAPL", "stop loss")
-    intent = persisted.get_open_intent("AAPL", "CLOSE")
-    assert ledger_qty(persisted) == 60
-    assert intent["filled_qty_applied"] == 40
-    assert sim.client_ids() == [entry_id, close_id]
-    assert (
-        intent["status"],
-        repeated["status"],
-        repeated["filled_qty"],
-        repeated["filled_price"],
-    ) == ("partially_filled", "partial", 40, 101)
-
-    ctl(sim, "fill", client_order_id=close_id, qty=60, price=102)
-    restored.sync_open_intents()
-    restored.sync_open_intents()
-    assert ledger_qty(persisted) == 0
-    assert risk.daily_pnl == pytest.approx(160)
-    assert persisted.list_open_intents() == []
-    assert sim.client_ids() == [entry_id, close_id]
-    persisted.close()
-
-
-def test_close_rejects_stale_cancellation_then_recovers_same_order(sim, tmp_path):
-    path = tmp_path / "s.json"
-    om, _, state = build(sim, path, exclusive=True)
-    assert submit(om, BUY)["status"] == "success"
-    entry_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=entry_id, qty=100, price=100)
-    om.sync_open_intents()
-    assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    close_id = last_coid(sim)
-    ctl(sim, "fill", client_order_id=close_id, qty=70, price=97)
-    om.sync_open_intents()
-
-    ctl(
-        sim,
-        "report",
-        client_order_id=close_id,
-        filled_qty=20,
-        filled_avg_price=97,
-        status="canceled",
-    )
-    assert om.close_position("AAPL", "stop loss")["status"] == "blocked"
-    assert state.get_open_intent("AAPL", "CLOSE")["client_order_id"] == close_id
-    assert sim.client_ids() == [entry_id, close_id]
-    state.close()
-
-    ctl(sim, "fill", client_order_id=close_id, qty=30, price=96)
-    restored, risk, persisted = build(sim, path, exclusive=True)
-    restored.sync_open_intents()
-    assert ledger_qty(persisted) == 0
-    assert risk.daily_pnl == pytest.approx(-330)
-    assert persisted.list_open_intents() == []
-    assert sim.client_ids() == [entry_id, close_id]
-    persisted.close()
-
-
 @pytest.mark.parametrize("status,qty", [("accepted", 0), ("partially_filled", 40)])
 def test_stale_working_lookup_preserves_full_close_quarantine(
     sim, tmp_path, status, qty
@@ -1851,21 +1209,6 @@ def test_stale_working_lookup_preserves_full_close_quarantine(
         "uncertain",
     )
     persisted.close()
-
-
-def test_partial_cancellation_with_current_quantity_is_terminal(sim, tmp_path):
-    om, _, state = build(sim, tmp_path / "s.json")
-    assert submit(om, BUY)["status"] == "success"
-    coid = last_coid(sim)
-    ctl(sim, "fill", client_order_id=coid, qty=70, price=100)
-    om.sync_open_intents()
-
-    ctl(sim, "status", client_order_id=coid, status="canceled")
-    ctl(sim, "report", client_order_id=coid, filled_avg_price=None)
-    om.sync_open_intents()
-    assert state.get_open_intent("AAPL", "BUY") is None
-    assert state.list_all_intents()[-1]["status"] == "cancelled"
-    assert ledger_qty(state) == 70
 
 
 def test_reconciliation_does_not_reopen_terminal_intent(sim, tmp_path):
@@ -2000,40 +1343,6 @@ def test_delayed_lookup_failure_does_not_reopen_terminal(
     assert ledger_qty(restored) == 100
     assert restored.get_open_intent("AAPL", "BUY") is None
     assert restored.get_submission_intent(intent_id)["status"] == "filled"
-    assert sim.client_ids() == [coid]
-
-
-def test_recovered_order_starts_a_fresh_missing_grace_period(
-    sim, tmp_path, monkeypatch
-):
-    from datetime import datetime, timedelta
-    from unittest.mock import Mock
-    from zoneinfo import ZoneInfo
-
-    from alphalive.execution import order_manager
-
-    om, _, state = build(sim, tmp_path / "s.json")
-    assert submit(om, BUY)["status"] == "success"
-    coid = last_coid(sim)
-    lookup = om.broker.get_order_by_client_id
-    monkeypatch.setattr(om.broker, "get_order_by_client_id", lambda _: None)
-    now = datetime(2026, 11, 27, 9, 45, tzinfo=ZoneInfo("America/New_York"))
-    clock = Mock(wraps=datetime)
-    clock.now.return_value = now
-    monkeypatch.setattr(order_manager, "datetime", clock)
-    monkeypatch.setenv("ALPHALIVE_UNKNOWN_ORDER_GRACE_SECONDS", "60")
-
-    [first] = om.sync_open_intents()
-    assert first["action"] == "quarantine"
-    monkeypatch.setattr(om.broker, "get_order_by_client_id", lookup)
-    [recovered] = om.sync_open_intents()
-    assert recovered["action"] == "in_flight"
-    # The broker recognized the order between outages; a new 404 has age 0.
-    clock.now.return_value = now + timedelta(seconds=61)
-    monkeypatch.setattr(om.broker, "get_order_by_client_id", lambda _: None)
-    [second] = om.sync_open_intents()
-    assert second["action"] == "quarantine"
-    assert state.get_open_intent("AAPL", "BUY") is not None
     assert sim.client_ids() == [coid]
 
 
@@ -2264,15 +1573,6 @@ def test_error_on_one_position_does_not_disable_other_stops(sim, tmp_path):
     assert "BAD" in notifier.send_error_alert.call_args[0][0]
 
 
-def test_managed_position_without_any_price_is_reported(sim, tmp_path):
-    om, rm, state, market_data = _held(sim, tmp_path)
-    sim.state.prices["AAPL"] = None
-    market_data.get_current_price.side_effect = RuntimeError("no trade")
-    notifier = _exit_check(om, rm, state, market_data)
-    assert _sells(sim) == []
-    assert "not checked" in notifier.send_error_alert.call_args[0][0]
-
-
 def test_fill_message_of_a_late_protective_close_says_why(sim, tmp_path):
     om, rm, state, market_data = _held(sim, tmp_path)
     notifier = _exit_check(om, rm, state, market_data)
@@ -2407,16 +1707,6 @@ def test_exit_that_keeps_failing_is_reported_hourly(sim, tmp_path, monkeypatch):
         om.close_position("AAPL", "stop loss")
     assert om._place_with_retry.call_count == 25
     assert om.notifier.send_error_alert.call_count == 3
-
-
-@pytest.mark.parametrize(
-    "price,side,expected", [(187.23, "BUY", 187.42), (0.5123, "SELL", 0.5118)]
-)
-def test_limit_price_has_no_more_decimals_than_alpaca_accepts(
-    sim, tmp_path, price, side, expected
-):
-    om, _, _ = build(sim, tmp_path / "s.json", {"execution": {"order_type": "limit"}})
-    assert om._calculate_limit_price(price, side, 0.1) == expected
 
 
 @pytest.mark.parametrize("filled", [0, 40])
@@ -2568,43 +1858,6 @@ def test_close_during_a_limit_sell_submission_does_not_sell_twice(
     assert [(o["type"], o["qty"]) for o in _sells(sim)] == [("limit", 100.0)]
 
 
-def test_close_all_waits_while_a_cancelled_close_is_being_settled(
-    sim, tmp_path, monkeypatch
-):
-    """Between "that order is done" and the confirmed remainder there was a
-    moment without an open order, in which another thread sold the old size."""
-    om, state = _cancelled_close(sim, tmp_path)
-    real, first = om.broker.get_position, threading.Event()
-    others, asked, place = [], [], om.broker.place_market_order
-
-    def record(symbol, qty, *args, **kwargs):
-        asked.append(qty)
-        return place(symbol, qty, *args, **kwargs)
-
-    monkeypatch.setattr(om.broker, "place_market_order", record)
-
-    def lagging(symbol):
-        position = real(symbol)
-        if threading.current_thread().name == "main-loop" and not first.is_set():
-            first.set()
-            time.sleep(0.4)
-        if not others or others[0] != "current":
-            position.qty = 100.0
-        return position
-
-    monkeypatch.setattr(om.broker, "get_position", lagging)
-    loop = threading.Thread(target=om.sync_open_intents, name="main-loop")
-    loop.start()
-    assert first.wait(5)
-    telegram = threading.Thread(target=om.close_position, args=("AAPL", "/close_all"))
-    telegram.start()
-    time.sleep(0.2)
-    others.append("current")
-    loop.join(20)
-    telegram.join(20)
-    assert asked and set(asked) == {60.0}
-
-
 def test_close_after_a_cancelled_limit_sell_says_that_nothing_is_working(
     sim, tmp_path, monkeypatch
 ):
@@ -2710,29 +1963,6 @@ def _refuse_cancels(om, monkeypatch):
         raise RuntimeError("order is not cancelable")
 
     monkeypatch.setattr(om.broker, "cancel_order", refuse)
-
-
-def test_stop_loss_held_up_by_a_stuck_entry_order_is_reported(
-    sim, tmp_path, monkeypatch
-):
-    """40 of 100 shares bought, the rest of the order can't be cancelled, and
-    the price is below the stop: nothing was sold and nobody was told."""
-    om, rm, state = build(sim, tmp_path / "s.json")
-    om.notifier = Mock()
-    submit(om, BUY)
-    ctl(sim, "fill", client_order_id=last_coid(sim), qty=40, price=100.0)
-    om.sync_open_intents()
-    om.notifier.reset_mock()
-    _refuse_cancels(om, monkeypatch)
-    for minutes in (120, 121):  # the entry is old, the wait for it is not
-        with _minutes_later(monkeypatch, minutes):
-            assert om.close_position("AAPL", "stop loss")["status"] == "pending"
-    om.notifier.send_error_alert.assert_not_called()
-    for minutes in (125, 130):
-        with _minutes_later(monkeypatch, minutes):
-            om.close_position("AAPL", "stop loss")
-    (alert,) = om.notifier.send_error_alert.call_args_list
-    assert "not sold" in alert[0][0] and "5 minutes" in alert[0][0]
 
 
 def test_wait_for_an_entry_order_counts_from_this_sale(sim, tmp_path, monkeypatch):

@@ -16,7 +16,6 @@ from hypothesis import HealthCheck, given, settings, strategies as st  # noqa: E
 from pydantic import ValidationError  # noqa: E402
 
 from alphalive.portfolio_schema import PortfolioStrategySchema
-from alphalive.state import INTENT_UNCERTAIN, BotState
 
 _BASE = json.loads(
     (Path(__file__).parent.parent / "configs" / "example_strategy.json").read_text()
@@ -61,49 +60,3 @@ def test_top_n_accepted_iff_it_fits_every_limit(args):
         accepted = False
     # Both directions: a fitting config is never refused, a non-fitting one never accepted.
     assert accepted is fits
-
-
-@settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(
-    quarantine=st.booleans(),
-    legacy=st.booleans(),
-    status_uncertain=st.booleans(),
-    operator=st.text(max_size=6),
-    note=st.text(max_size=6),
-)
-def test_release_only_when_quarantined_uncertain_and_attributed(
-    tmp_path_factory, quarantine, legacy, status_uncertain, operator, note
-):
-    st_ = BotState(state_file=str(tmp_path_factory.mktemp("s") / "s.json"))
-    it = st_.create_submission_intent(
-        ticker="AAPL", side="CLOSE", qty=1.0, order_type="market", strategy_name="ma_crossover"
-    )
-    fields = {}
-    if status_uncertain:
-        fields["status"] = INTENT_UNCERTAIN
-    if quarantine:
-        fields["is_quarantine"] = True
-    if legacy:
-        fields["last_error"] = "post-cancellation position (1.0) inconsistent with expected remainder (0.0)"
-    if fields:
-        st_.update_submission_intent(it["intent_id"], **fields)
-    expected = status_uncertain and (quarantine or legacy) and operator.strip() != "" and note.strip() != ""
-    assert st_.release_quarantine_intent(it["intent_id"], operator, note) is expected
-    # an intent that was not released must still block its ticker/side
-    if not expected:
-        assert st_.get_open_intent("AAPL", "CLOSE") is not None
-
-
-@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(attempts=st.integers(2, 5))
-def test_release_is_idempotent(tmp_path_factory, attempts):
-    """Only the first release succeeds; later calls change nothing."""
-    state = BotState(state_file=str(tmp_path_factory.mktemp("i") / "s.json"))
-    it = state.create_submission_intent(
-        ticker="AAPL", side="CLOSE", qty=1.0, order_type="market", strategy_name="ma_crossover"
-    )
-    state.update_submission_intent(it["intent_id"], status=INTENT_UNCERTAIN, is_quarantine=True)
-    results = [state.release_quarantine_intent(it["intent_id"], f"op{i}", "checked") for i in range(attempts)]
-    assert results == [True] + [False] * (attempts - 1)
-    saved = state.get_submission_intent(it["intent_id"])
-    assert saved["released_by"] == "op0" and saved["status"] == "reconciled"

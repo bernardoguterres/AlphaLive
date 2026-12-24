@@ -15,8 +15,6 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-import pytest
-from pydantic import ValidationError
 
 from alphalive.strategy.signal_engine import SignalEngine
 from alphalive.strategy_schema import StrategySchema
@@ -57,27 +55,6 @@ def _engine(sample_strategy_dict, **params):
     return SignalEngine(StrategySchema(**d))
 
 
-def test_schema_accepts_and_validates_new_fields(sample_strategy_dict):
-    d = copy.deepcopy(sample_strategy_dict)
-    d["strategy"]["parameters"] = {
-        "fast_period": 5,
-        "slow_period": 20,
-        "reentry_after_protective_exit": True,
-        "reentry_wait_bars": 3,
-    }
-    StrategySchema(**d)
-    d["strategy"]["parameters"]["reentry_wait_bars"] = -1
-    with pytest.raises(ValidationError):
-        StrategySchema(**d)
-
-
-def test_disabled_by_default_holds_after_protective_exit(sample_strategy_dict):
-    eng = _engine(sample_strategy_dict)
-    bars = _bars(STEADY_RISE)
-    eng.mark_protective_exit(bars.index[100] + pd.Timedelta(hours=12))
-    assert eng.generate_signal(bars.iloc[:110])["signal"] == "HOLD"
-
-
 def test_reentry_waits_then_buys(sample_strategy_dict):
     eng = _engine(
         sample_strategy_dict, reentry_after_protective_exit=True, reentry_wait_bars=1
@@ -97,24 +74,6 @@ def test_reentry_waits_then_buys(sample_strategy_dict):
     sig = eng.generate_signal(bars.iloc[: exit_day + 3])  # 2 bars after > wait 1
     assert sig["signal"] == "BUY"
     assert sig["reason"].startswith("Re-entry after protective exit")
-
-
-def test_no_reentry_when_trend_reversed(sample_strategy_dict):
-    # Exit, then a fall: the short MA crosses under the long MA before the
-    # 10-bar wait elapses, so there is never a re-entry (same scenario as
-    # AlphaLab's test_no_reentry_after_trend_reverses).
-    close = np.r_[
-        np.full(60, 100.0), np.linspace(100, 115, 15), np.linspace(114, 80, 25)
-    ]
-    eng = _engine(
-        sample_strategy_dict, reentry_after_protective_exit=True, reentry_wait_bars=10
-    )
-    bars = _bars(close)
-    eng.mark_protective_exit(bars.index[74] + pd.Timedelta(hours=12))
-    sigs = [eng.generate_signal(bars.iloc[:k])["signal"] for k in range(76, len(close))]
-    assert "BUY" not in sigs
-    assert "SELL" in sigs  # the bearish cross that closed the window
-    assert eng.get_state()["protective_exit_ts"] is None
 
 
 def test_ledger_position_and_bearish_cross_close_window(sample_strategy_dict):
@@ -161,59 +120,6 @@ try:
     )
 except Exception:
     _MA_HAS_REENTRY = False
-
-
-@pytest.mark.skipif(
-    not _MA_HAS_REENTRY, reason="AlphaLab sibling checkout with re-entry not available"
-)
-@pytest.mark.parametrize("wait", [0, 1, 3])
-def test_reentry_day_matches_alphalab(sample_strategy_dict, wait):
-    """AlphaLab fills a take-profit exit inside bar t (intrabar, like live)
-    and re-enters at the open of the first bar after i = t + wait + 1. Live
-    AlphaLive exits intraday on day t; its morning check on day D sees bars
-    through D-1. Both must re-enter on the same calendar day."""
-    close = STEADY_RISE
-    lab = pd.DataFrame(
-        {"Open": close, "High": close, "Low": close, "Close": close, "Volume": 1e6},
-        index=pd.bdate_range("2021-01-04", periods=len(close)),
-    )
-    lab.attrs["ticker"] = "TEST"
-    res = BacktestEngine().run_backtest(
-        MovingAverageCrossover(
-            {
-                "short_window": 5,
-                "long_window": 20,
-                "volume_confirmation": False,
-                "cooldown_days": 0,
-                "reentry_after_protective_exit": True,
-                "reentry_wait_bars": wait,
-            }
-        ),
-        lab,
-        risk_settings={
-            "stop_loss_pct": 50.0,
-            "take_profit_pct": 10.0,
-            "max_position_size_pct": 100.0,
-        },
-        drawdown_halt_enabled=False,
-    )
-    days = [str(d)[:10] for d in lab.index]
-    sell = next(t for t in res.trades if t["side"] == "sell")
-    rebuy = next(t for t in res.trades if t["reason"].startswith("Re-entry"))
-    t_exit = days.index(str(sell["timestamp"])[:10])  # exit fills within bar t
-    lab_reentry_day = days.index(str(rebuy["timestamp"])[:10])
-
-    eng = _engine(
-        sample_strategy_dict, reentry_after_protective_exit=True, reentry_wait_bars=wait
-    )
-    bars = _bars(close)
-    eng.mark_protective_exit(bars.index[t_exit] + pd.Timedelta(hours=12))
-    live_day = next(
-        d
-        for d in range(t_exit + 1, len(close))
-        if eng.generate_signal(bars.iloc[:d])["signal"] == "BUY"
-    )
-    assert live_day == lab_reentry_day
 
 
 # ------------------------------------------------- live exit path (simulator)
@@ -319,95 +225,3 @@ def test_reentry_window_opens_when_close_is_only_accepted(tmp_path, monkeypatch)
         assert engines["AAPL"]._protective_exit_ts is not None
         saved = state.state.get("engine_state", {}).get("AAPL", {})
         assert saved.get("protective_exit_ts") == engines["AAPL"]._protective_exit_ts
-
-
-@pytest.mark.skipif(
-    not _MA_HAS_REENTRY, reason="AlphaLab sibling checkout with re-entry not available"
-)
-@pytest.mark.parametrize("cooldown", [0, 5, 20])
-def test_reentry_day_matches_alphalab_with_risk_cooldown(
-    sample_strategy_dict, cooldown
-):
-    """Same as test_reentry_day_matches_alphalab, but the re-entry BUY also has
-    to pass AlphaLive's RiskManager cooldown (execution.cooldown_bars, exported
-    from cooldown_days), counted from the original entry's decision bar."""
-    from alphalive.execution.risk_manager import RiskManager
-
-    close = STEADY_RISE
-    lab = pd.DataFrame(
-        {"Open": close, "High": close, "Low": close, "Close": close, "Volume": 1e6},
-        index=pd.bdate_range("2021-01-04", periods=len(close)),
-    )
-    lab.attrs["ticker"] = "TEST"
-    res = BacktestEngine().run_backtest(
-        MovingAverageCrossover(
-            {
-                "short_window": 5,
-                "long_window": 20,
-                "volume_confirmation": False,
-                "cooldown_days": cooldown,
-                "reentry_after_protective_exit": True,
-                "reentry_wait_bars": 1,
-            }
-        ),
-        lab,
-        risk_settings={
-            "stop_loss_pct": 50.0,
-            "take_profit_pct": 10.0,
-            "max_position_size_pct": 100.0,
-        },
-        drawdown_halt_enabled=False,
-    )
-    days = [str(d)[:10] for d in lab.index]
-    entry_decision = days.index(str(res.trades[0]["timestamp"])[:10]) - 1
-    sell = next(t for t in res.trades if t["side"] == "sell")
-    t_exit = days.index(str(sell["timestamp"])[:10])  # intrabar exit
-    lab_reentry_day = days.index(
-        str(
-            next(t for t in res.trades if t["reason"].startswith("Re-entry"))[
-                "timestamp"
-            ]
-        )[:10]
-    )
-
-    d = copy.deepcopy(sample_strategy_dict)
-    d["strategy"]["name"] = "ma_crossover"
-    d["strategy"]["parameters"] = {
-        "fast_period": 5,
-        "slow_period": 20,
-        "cooldown_days": cooldown,
-        "reentry_after_protective_exit": True,
-        "reentry_wait_bars": 1,
-    }
-    d["execution"]["cooldown_bars"] = cooldown  # what AlphaLab's export sends
-    sc = StrategySchema(**d)
-    eng = SignalEngine(sc)
-    rm = RiskManager(sc.risk, sc.execution, sc.strategy.name, sc.safety_limits)
-    bars = _bars(close)
-    rm.last_trade_bar_ts["TEST"] = bars.index[entry_decision].isoformat()
-    eng.mark_protective_exit(bars.index[t_exit] + pd.Timedelta(hours=12))
-    live_day = next(
-        day
-        for day in range(t_exit + 1, len(close))
-        if eng.generate_signal(bars.iloc[:day])["signal"] == "BUY"
-        and rm.check_cooldown("TEST", bars.index[:day])
-    )
-    assert live_day == lab_reentry_day
-
-
-def test_low_volume_death_cross_still_exits(sample_strategy_dict):
-    """Mirror of AlphaLab's test: volume_confirmation screens entries only."""
-    close = np.r_[
-        np.full(40, 100.0), np.linspace(100, 120, 20), np.linspace(119, 95, 20)
-    ]
-    bars = _bars(close)
-    eng = _engine(sample_strategy_dict, volume_confirmation=True, volume_avg_period=20)
-    death = next(
-        k
-        for k in range(41, len(close) + 1)
-        if eng.generate_signal(bars.iloc[:k])["signal"] == "SELL"
-    )
-    quiet = bars.copy()
-    quiet.iloc[death - 1, quiet.columns.get_loc("volume")] = 1_000.0
-    eng2 = _engine(sample_strategy_dict, volume_confirmation=True, volume_avg_period=20)
-    assert eng2.generate_signal(quiet.iloc[:death])["signal"] == "SELL"

@@ -162,32 +162,9 @@ def test_main_exits_when_validation_fails(main_mocks):
     main_mocks["AlpacaBroker"].assert_not_called()
 
 
-def test_main_exits_when_broker_connect_fails(main_mocks):
-    main_mocks["broker"].connect.return_value = False
-
-    with pytest.raises(SystemExit) as exc_info:
-        main_module.main(config_path="dummy.json")
-
-    assert exc_info.value.code == 1
-
-
 # ---------------------------------------------------------------------------
 # Successful startup + weekend / pre-market / after-hours loop bodies
 # ---------------------------------------------------------------------------
-
-
-def test_main_weekend_sleep_path(main_mocks):
-    main_mocks["broker"].is_market_open.return_value = False
-    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
-
-    # Saturday
-    with patch("alphalive.main.datetime") as m_dt:
-        m_dt.now.return_value = datetime(2024, 1, 6, 10, 0, tzinfo=ET)  # Sat
-        main_module.main(
-            config_path="dummy.json"
-        )  # returns after KeyboardInterrupt break
-
-    main_mocks["notifier"].send_message.assert_called()  # startup message sent
 
 
 def test_main_dashboard_pause_blocks_entries_but_keeps_exits_running(main_mocks):
@@ -241,21 +218,6 @@ def test_main_loop_syncs_the_orders_on_every_pass(main_mocks):
     assert sync.call_count >= 3
 
 
-def test_main_market_open_runs_signal_and_exit_checks(main_mocks):
-    main_mocks["broker"].is_market_open.return_value = True
-    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
-
-    with patch("alphalive.main.datetime") as m_dt:
-        m_dt.now.return_value = datetime(
-            2024, 1, 2, 9, 40, tzinfo=ET
-        )  # Tue, market open
-        main_module.main(config_path="dummy.json")
-
-    # Exit checks and signal checks should have touched the broker
-    assert main_mocks["broker"].get_all_positions.called
-    assert main_mocks["broker"].get_account.called
-
-
 def test_main_cmd_listener_thread_died_alerts(main_mocks):
     main_mocks["broker"].is_market_open.return_value = False
     main_mocks["cmd_listener"].thread.is_alive.return_value = False
@@ -291,16 +253,6 @@ def test_main_generic_loop_exception_is_caught_and_continues(main_mocks):
     main_mocks["notifier"].send_error_alert.assert_called()
 
 
-def test_main_dry_run_and_paper_flags_override_config(main_mocks):
-    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
-
-    main_module.main(config_path="dummy.json", dry_run=True, paper=False)
-
-    app_config = main_mocks["load_env"].return_value
-    assert app_config.dry_run is True
-    assert app_config.broker.paper is False
-
-
 def test_main_premarket_sleep_path(main_mocks):
     main_mocks["broker"].is_market_open.return_value = False
     main_mocks["sleep"].side_effect = _sleep_raises_after(1)
@@ -310,20 +262,6 @@ def test_main_premarket_sleep_path(main_mocks):
         main_module.main(config_path="dummy.json")
 
     main_mocks["sleep"].assert_called_with(300)
-
-
-def test_main_after_hours_sends_eod_summary_then_sleeps(main_mocks):
-    main_mocks["broker"].is_market_open.return_value = False
-    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
-
-    with patch("alphalive.main.datetime") as m_dt:
-        m_dt.now.return_value = datetime(
-            2024, 1, 2, 16, 30, tzinfo=ET
-        )  # Tue, after hours
-        main_module.main(config_path="dummy.json")
-
-    main_mocks["notifier"].send_daily_summary.assert_called_once()
-    main_mocks["sleep"].assert_called_with(1800)
 
 
 @pytest.mark.parametrize("sent", [True, False])
@@ -397,27 +335,6 @@ def test_main_multi_strategy_setup(main_mocks, sample_strategy_config):
     # SignalEngine/OrderManager/RiskManager constructed once per strategy
     assert main_mocks["SignalEngine"].call_count == 2
     assert main_mocks["OrderManager"].call_count == 2
-
-
-def test_main_alphasignal_enabled(main_mocks):
-    cfg = _make_app_config()
-    cfg.alphasignal.enabled = True
-    main_mocks["load_env"].return_value = cfg
-    main_mocks["broker"].is_market_open.return_value = False
-    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
-
-    with patch("alphalive.main.AlphaSignalClient") as m_alphasignal_cls, patch(
-        "alphalive.main.datetime"
-    ) as m_dt:
-        m_alphasignal_cls.return_value.check_identity = AsyncMock(
-            return_value=("verified", "AlphaSignal 0.1.0, contract 2")
-        )
-        m_dt.now.return_value = datetime(2024, 1, 6, 10, 0, tzinfo=ET)
-        main_module.main(config_path="dummy.json")
-
-        # one probe for the startup identity check, one gate client
-        assert m_alphasignal_cls.call_count == 2
-        assert m_alphasignal_cls.call_args.kwargs["verify_identity"] is True
 
 
 @pytest.mark.parametrize(

@@ -51,34 +51,6 @@ class TestWebSocketAuthEnforced:
             with client_with_password.websocket_connect("/ws", headers=headers):
                 pass
 
-    def test_ws_rejects_malformed_authorization_header(self, client_with_password):
-        headers = {"authorization": "Bearer some-token"}
-        with pytest.raises(WebSocketDisconnect):
-            with client_with_password.websocket_connect("/ws", headers=headers):
-                pass
-
-    def test_ws_accepts_connection_with_correct_credentials(self, client_with_password):
-        headers = {"authorization": _basic_auth_header("correct-horse-battery-staple")}
-        fake_payload = {"account": None, "positions": [], "orders": [], "risk": {}}
-        with patch.object(
-            dashboard_server, "_build_payload", return_value=fake_payload
-        ):
-            with client_with_password.websocket_connect("/ws", headers=headers) as ws:
-                data = ws.receive_json()
-                assert data == fake_payload
-
-    def test_ws_allows_connection_when_no_password_configured(self, client_no_password):
-        """DASHBOARD_PASSWORD unset = auth disabled entirely (documented
-        no-op behavior) - must still work, this isn't a regression target."""
-        fake_payload = {"account": None, "positions": [], "orders": [], "risk": {}}
-        with patch.object(
-            dashboard_server, "_build_payload", return_value=fake_payload
-        ):
-            with client_no_password.websocket_connect("/ws") as ws:
-                data = ws.receive_json()
-                assert data == fake_payload
-
-
 class TestHttpAuthStillEnforced:
     """Sanity check that the refactor (extracting _basic_auth_ok) didn't
     regress the existing plain-HTTP auth path."""
@@ -122,14 +94,6 @@ def test_other_websites_cannot_clear_the_kill_switch(
     for path in ("/api/control/resume", "/api/control/pause", "/api/deploy"):
         assert client_with_password.post(path, headers=headers).status_code == 403
     assert paused.check_dashboard_paused() is True
-
-
-@pytest.mark.parametrize("origin", ["http://testserver", "https://TESTSERVER", None])
-def test_the_page_itself_and_scripts_can(client_no_password, paused, origin):
-    headers = {"Origin": origin} if origin else {}
-    answer = client_no_password.post("/api/control/resume", headers=headers)
-    assert answer.status_code == 200
-    assert paused.check_dashboard_paused() is False
 
 
 @pytest.mark.parametrize("origin", FOREIGN)

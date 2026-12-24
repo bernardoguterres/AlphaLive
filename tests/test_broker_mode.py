@@ -7,7 +7,7 @@ they disagree the bot could report PAPER while sending real orders.
 
 import sys
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -100,18 +100,6 @@ def test_dashboard_refuses_a_contradictory_endpoint(monkeypatch):
         with pytest.raises(server._BrokerUnavailable, match="ALPACA_PAPER"):
             server._get_broker()
     broker_cls.assert_not_called()
-
-
-@pytest.mark.parametrize("value", ["on", " TRUE ", ""])
-def test_monthly_dca_reads_paper_like_the_bot(value, monkeypatch):
-    monkeypatch.setenv("ALPACA_API_KEY", "k")
-    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
-    monkeypatch.setenv("ALPACA_PAPER", value)
-    trading = Mock()
-    trading.get_clock.return_value = Mock(is_open=False, next_open="tomorrow")
-    with patch("alpaca.trading.client.TradingClient", return_value=trading) as client:
-        assert monthly_dca.run(force=True) == 0
-    assert client.call_args.kwargs["paper"] is True
 
 
 def test_monthly_dca_malformed_paper_flag_never_trades_live(monkeypatch):

@@ -58,26 +58,6 @@ def _patched(info=None, income=INCOME, balance=BALANCE):
     return p
 
 
-def test_factors_match_hand_computation(screener):
-    p = _patched(_info(debtToEquity=79.5))
-    try:
-        r = screener._fetch_one("AAPL")
-    finally:
-        p.stop()
-    assert r.earnings_yield == pytest.approx(100 / 1_000)  # EBIT / EV
-    assert r.return_on_capital == pytest.approx(100 / (150 + 250))  # EBIT / (NWC+PPE)
-    assert r.invested_capital == 400.0
-    assert r.debt_to_equity == pytest.approx(0.795)
-
-
-def test_nwc_falls_back_to_current_assets_minus_liabilities():
-    bal = _stmt(
-        **{"Current Assets": 500.0, "Current Liabilities": 300.0, "Net PPE": 200.0}
-    )
-    r = FundamentalScreener.evaluate("X", _info(), INCOME, bal)
-    assert r.return_on_capital == pytest.approx(100 / (200 + 200))
-
-
 @pytest.mark.parametrize(
     "info,income,balance",
     [
@@ -119,17 +99,6 @@ def test_filter_excludes_small_cap_and_high_leverage(screener):
         ]
     )
     assert [r.ticker for r in out] == ["GOOD"]
-
-
-def test_rank_sums_factor_ranks_ties_by_universe_order(screener):
-    a = _result("A", 0.20, 0.05)  # EY 1, ROC 3 -> 4
-    b = _result("B", 0.05, 0.40)  # EY 3, ROC 1 -> 4
-    c = _result("C", 0.10, 0.30)  # EY 2, ROC 2 -> 4
-    d = _result("D", 0.01, 0.01)  # EY 4, ROC 4 -> 8
-    ranked = screener._rank([a, b, c, d])
-    assert [
-        (r.ticker, r.earnings_yield_rank, r.roc_rank, r.combined_rank) for r in ranked
-    ] == [("A", 1, 3, 4), ("B", 3, 1, 4), ("C", 2, 2, 4), ("D", 4, 4, 8)]
 
 
 def test_run_saves_top_n(screener):

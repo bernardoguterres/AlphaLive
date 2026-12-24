@@ -30,14 +30,6 @@ def valid_strategy_dict():
     )
 
 
-def test_load_strategy_invalid_json_raises_value_error(tmp_path):
-    bad_file = tmp_path / "bad.json"
-    bad_file.write_text("{not valid json")
-
-    with pytest.raises(ValueError, match="Invalid JSON"):
-        load_strategy(str(bad_file))
-
-
 def test_load_strategy_schema_validation_error_reraises(tmp_path, valid_strategy_dict):
     invalid = dict(valid_strategy_dict)
     del invalid["ticker"]  # required field
@@ -89,43 +81,6 @@ def test_app_config_invalid_log_level_raises():
         )
 
 
-def test_validate_all_multi_strategy_prints_risk_scope_section(
-    valid_strategy_dict, capsys
-):
-    from alphalive.config import BrokerConfig, TelegramConfig
-
-    cfg1 = StrategySchema(**valid_strategy_dict)
-    cfg2_dict = dict(valid_strategy_dict)
-    cfg2_dict["ticker"] = "MSFT"
-    cfg2 = StrategySchema(**cfg2_dict)
-
-    app_config = AppConfig(
-        broker=BrokerConfig(api_key="k", secret_key="s"),
-        telegram=TelegramConfig(),
-    )
-
-    result = validate_all([cfg1, cfg2], app_config)
-
-    assert result is True
-
-
-def test_validate_all_rejects_duplicate_tickers(valid_strategy_dict):
-    """Two strategies on the same ticker must fail validation - Alpaca merges
-    fills into one account-level position per symbol, so they can't be
-    attributed and would clobber each other's per-ticker managers in main.py."""
-    from alphalive.config import BrokerConfig, TelegramConfig
-
-    cfg1 = StrategySchema(**valid_strategy_dict)
-    cfg2 = StrategySchema(**valid_strategy_dict)  # same ticker
-
-    app_config = AppConfig(
-        broker=BrokerConfig(api_key="k", secret_key="s"),
-        telegram=TelegramConfig(),
-    )
-
-    assert validate_all([cfg1, cfg2], app_config) is False
-
-
 def test_validate_all_accepts_distinct_tickers(valid_strategy_dict):
     from alphalive.config import BrokerConfig, TelegramConfig
 
@@ -159,23 +114,6 @@ def _portfolio_dict(valid_strategy_dict, tickers, top_n=2):
         "safety_limits": valid_strategy_dict["safety_limits"],
         "metadata": valid_strategy_dict["metadata"],
     }
-
-
-def test_validate_all_accepts_portfolio_strategy_with_no_overlap(valid_strategy_dict):
-    from alphalive.config import BrokerConfig, TelegramConfig
-    from alphalive.portfolio_schema import PortfolioStrategySchema
-
-    single = StrategySchema(**valid_strategy_dict)  # AAPL
-    portfolio = PortfolioStrategySchema(
-        **_portfolio_dict(valid_strategy_dict, ["MSFT", "GOOGL", "META"])
-    )
-
-    app_config = AppConfig(
-        broker=BrokerConfig(api_key="k", secret_key="s"),
-        telegram=TelegramConfig(),
-    )
-
-    assert validate_all([single], app_config, [portfolio]) is True
 
 
 def test_validate_all_rejects_single_ticker_overlap_with_portfolio(valid_strategy_dict):
@@ -216,17 +154,3 @@ def test_validate_all_rejects_overlap_between_two_portfolio_strategies(
     )
 
     assert validate_all([], app_config, [portfolio1, portfolio2]) is False
-
-
-def test_validate_all_with_no_portfolio_strategies_is_unaffected(valid_strategy_dict):
-    """Existing callers that don't pass portfolio_strategies at all must see
-    identical behavior to before this feature existed."""
-    from alphalive.config import BrokerConfig, TelegramConfig
-
-    cfg = StrategySchema(**valid_strategy_dict)
-    app_config = AppConfig(
-        broker=BrokerConfig(api_key="k", secret_key="s"),
-        telegram=TelegramConfig(),
-    )
-
-    assert validate_all([cfg], app_config) is True

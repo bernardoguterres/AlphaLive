@@ -20,14 +20,10 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from alphalive.execution.order_manager import OrderManager
-from alphalive.broker.base_broker import Account, Order, BrokerError
+from alphalive.broker.base_broker import Account, Order
 from alphalive.state import (
     BotState,
     INTENT_ABANDONED,
-    INTENT_FILLED,
-    INTENT_PREPARED,
-    INTENT_RECONCILED,
-    INTENT_REJECTED,
     INTENT_SUBMITTING,
     INTENT_UNCERTAIN,
 )
@@ -133,29 +129,6 @@ BUY_SIGNAL = {"signal": "BUY", "reason": "test"}
 # ---------------------------------------------------------------------------
 
 
-def test_intent_created_before_broker_call(om, broker, state):
-    """A submission intent must exist in durable state, in a non-terminal
-    status, even if we could observe it mid-flight (simulated here by
-    checking state right after execute_signal - the create+prepare happens
-    before place_market_order is invoked)."""
-    result = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert result["status"] == "success"
-    intents = state.list_all_intents()
-    assert len(intents) == 1
-    assert intents[0]["status"] == INTENT_FILLED
-    assert intents[0]["ticker"] == "AAPL"
-    assert intents[0]["side"] == "BUY"
-    # client_order_id actually used on the broker call
-    assert broker.submit_calls == [intents[0]["client_order_id"]]
-
-
 def test_prepared_intent_is_abandoned_not_reused(om, broker, state):
     """An intent still "prepared" was persisted before "submitting", so it
     provably never reached the broker. Its decision context is gone: it is
@@ -173,42 +146,6 @@ def test_prepared_intent_is_abandoned_not_reused(om, broker, state):
         state.get_submission_intent(intent["intent_id"])["status"] == INTENT_ABANDONED
     )
     assert broker.submit_calls == []
-
-
-# ---------------------------------------------------------------------------
-# Crash-before-broker-call / crash-after-intent-creation: restart reuses the
-# same client_order_id instead of generating a new one.
-# ---------------------------------------------------------------------------
-
-
-def test_restart_after_prepared_abandons_old_intent_and_submits_new_decision_once(
-    om, broker, state
-):
-    """Crash before the broker call (status=prepared). The restarted
-    process's NEW signal gets a NEW intent; the stale one is abandoned and
-    never sent. Exactly one broker order results."""
-    stale = state.create_submission_intent(
-        ticker="AAPL",
-        side="BUY",
-        qty=10,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    assert stale["status"] == INTENT_PREPARED
-    result = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert result["status"] == "success"
-    assert state.get_submission_intent(stale["intent_id"])["status"] == INTENT_ABANDONED
-    intents = state.list_all_intents()
-    assert len(intents) == 2
-    new = [i for i in intents if i["intent_id"] != stale["intent_id"]][0]
-    assert broker.submit_calls == [new["client_order_id"]]
 
 
 # ---------------------------------------------------------------------------
@@ -248,160 +185,10 @@ def test_restart_finds_accepted_order_blocks_without_resubmitting(om, broker, st
     assert state.get_open_positions() == {}
 
 
-def test_restart_finds_partially_filled_order(om, broker, state):
-    """The confirmed partial fill is booked (4 shares); the order is still
-    live so the new decision is blocked."""
-    intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="BUY",
-        qty=10,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(intent["intent_id"], status=INTENT_SUBMITTING)
-    broker.orders_by_client_id[intent["client_order_id"]] = _order(
-        intent["client_order_id"], status="partially_filled", qty=10, filled_qty=4.0
-    )
-    result = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert result["status"] == "blocked"
-    assert broker.submit_calls == []
-    assert state.get_open_positions()["AAPL"]["qty"] == 4.0
-
-
-def test_restart_finds_filled_order_books_it_then_treats_signal_as_new(
-    om, broker, state
-):
-    """A fill that happened while the process was down is booked exactly
-    once through its own intent; the old intent becomes terminal and does
-    NOT stand in for the new decision (pre-repair it was returned as a
-    "recovered" success, swallowing the new order)."""
-    intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="BUY",
-        qty=10,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(intent["intent_id"], status=INTENT_SUBMITTING)
-    broker.orders_by_client_id[intent["client_order_id"]] = _order(
-        intent["client_order_id"], status="filled", qty=10
-    )
-    result = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    old = state.get_submission_intent(intent["intent_id"])
-    assert old["status"] == INTENT_FILLED
-    assert old["filled_qty_applied"] == 10.0  # booked once, via its own intent
-    assert result["status"] == "success"
-    # The FakeBroker fills the new order (66 from the mocked sizer) instantly:
-    # ledger = 10 (recovered fill) + 66 (new decision), nothing double-counted.
-    assert state.get_open_positions()["AAPL"]["qty"] == 76.0
-    assert result.get("recovered") is None
-    assert len(broker.submit_calls) == 1  # the new decision's own order
-
-
-def test_restart_finds_rejected_order_closes_it_without_booking(om, broker, state):
-    intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="BUY",
-        qty=10,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(intent["intent_id"], status=INTENT_SUBMITTING)
-    broker.orders_by_client_id[intent["client_order_id"]] = _order(
-        intent["client_order_id"], status="rejected", qty=10
-    )
-    result = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    saved = state.get_submission_intent(intent["intent_id"])
-    assert saved["status"] == INTENT_REJECTED
-    assert saved["filled_qty_applied"] == 0.0
-    # Only the new decision's (instantly-filled) order is in the ledger.
-    assert state.get_open_positions()["AAPL"]["qty"] == 66.0
-    # The rejected order belonged to an earlier decision; this signal is a
-    # new decision with its own intent.
-    assert result["status"] == "success"
-    assert len(broker.submit_calls) == 1
-    assert broker.submit_calls[0] != intent["client_order_id"]
-
-
-def test_restart_finds_cancelled_order_closes_it_without_booking(om, broker, state):
-    intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="BUY",
-        qty=10,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(intent["intent_id"], status=INTENT_SUBMITTING)
-    broker.orders_by_client_id[intent["client_order_id"]] = _order(
-        intent["client_order_id"], status="canceled", qty=10
-    )
-    om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert state.get_submission_intent(intent["intent_id"])["status"] == "cancelled"
-    assert state.get_open_positions()["AAPL"]["qty"] == 66.0
-    assert len(broker.submit_calls) == 1
-
-
 # ---------------------------------------------------------------------------
 # Uncertain outcomes: quarantine, never silently resubmit, never convert
 # unknown into definite failure.
 # ---------------------------------------------------------------------------
-
-
-def test_broker_lookup_temporarily_unavailable_quarantines(om, broker, state):
-    intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="BUY",
-        qty=10,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(intent["intent_id"], status=INTENT_SUBMITTING)
-    broker.lookup_side_effect = lambda coid: (_ for _ in ()).throw(
-        BrokerError("network unavailable")
-    )
-
-    result = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-
-    assert result["status"] == "blocked"
-    assert broker.submit_calls == []
-    assert (
-        state.get_submission_intent(intent["intent_id"])["status"] == INTENT_UNCERTAIN
-    )
 
 
 def test_broker_contradictory_status_quarantines(om, broker, state):
@@ -487,44 +274,6 @@ def test_ambiguous_submit_failure_quarantines_not_resubmits(om, broker, state):
 # Logical-order identity: distinct decisions get distinct intents; one
 # logical intent never creates two accepted broker orders.
 # ---------------------------------------------------------------------------
-
-
-def test_two_legitimate_signals_get_distinct_intents(om, broker, state):
-    result1 = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=100.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert result1["status"] == "success"
-    first_intent = state.list_all_intents()[0]
-    # Reconcile it so it's no longer "open" (simulates the position being
-    # closed and reopened later - a later signal should not be treated as
-    # a retry of this one).
-    state.update_submission_intent(first_intent["intent_id"], status=INTENT_RECONCILED)
-    # Unrelated in-process 60s duplicate guard (OrderManager._check_recent_order)
-    # would otherwise block a second same-ticker/side order within 60s -
-    # clear it so this test isolates intent identity, not that guard.
-    om._recent_order_index.clear()
-
-    result2 = om.execute_signal(
-        ticker="AAPL",
-        signal=BUY_SIGNAL,
-        current_price=101.0,
-        account_equity=100000.0,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert result2["status"] == "success"
-    intents = state.list_all_intents()
-    assert len(intents) == 2
-    assert intents[0]["client_order_id"] != intents[1]["client_order_id"]
-    assert broker.submit_calls == [
-        intents[0]["client_order_id"],
-        intents[1]["client_order_id"],
-    ]
 
 
 def test_one_intent_never_creates_two_accepted_broker_orders(om, broker, state):

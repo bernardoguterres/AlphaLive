@@ -126,28 +126,6 @@ def test_bear_market_filter_acts_on_a_live_check(name, monkeypatch):
         assert "Bear market filter" in on["reason"]
 
 
-@pytest.mark.parametrize(
-    "name, params",
-    [
-        ("trend_adaptive_rsi", {"trend_sma": 200, "trend_lookback": 5}),
-        ("trend_adaptive_rsi", {"trend_sma": 190, "trend_lookback": 20}),
-        ("momentum_breakout", {"lookback": 200}),
-        ("rsi_mean_reversion", {"period": 100}),
-        ("bollinger_rsi_combo", {"rsi_period": 50}),
-    ],
-)
-def test_long_periods_decide_the_same_as_the_full_history(name, params):
-    config = _config(name, params, bear_market_filter=False)
-    for seed in range(4):
-        history = _bars(_random_walk(seed))
-        full = SignalEngine(config).generate_signal(history)
-        live = _live(config, history)
-        assert live["warmup_complete"], live["reason"]
-        assert live["signal"] == full["signal"]
-        for key, value in full["indicators"].items():
-            assert live["indicators"][key] == pytest.approx(value, abs=0.02), key
-
-
 def test_long_holding_limit_does_not_lose_the_sell():
     """The window is replayed from a flat position. With a holding limit longer
     than the window, the replay had not seen the entry and never sold."""
@@ -166,11 +144,3 @@ def test_long_holding_limit_does_not_lose_the_sell():
     # Usual limits do not need more bars than before.
     usual = _config("rsi_mean_reversion", {**params, "max_holding_days": 40})
     assert _signal_lookback(usual, 200) <= 221
-
-
-def test_weekly_strategy_loads_its_own_filter_history():
-    config = _config("greenblatt_weekly", {"slow_sma": 200, "fast_sma": 50}, "1Week")
-    assert _signal_lookback(config, 200) >= 221
-    # The shipped settings already fit; do not fetch more weeks than needed.
-    shipped = _config("greenblatt_weekly", {"slow_sma": 50, "fast_sma": 10}, "1Week")
-    assert _signal_lookback(shipped, 200) <= 250

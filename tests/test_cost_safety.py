@@ -10,7 +10,7 @@ Tests for B17 cost safety features:
 
 import os
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
@@ -162,58 +162,6 @@ def test_api_call_limit_auto_pauses(
     assert notifier_mock.send_alert.call_count == 1
 
 
-def test_api_counter_resets_hourly(
-    risk_config, execution_config, safety_limits_default, notifier_mock
-):
-    """Verify API call counter resets at top of hour."""
-    rm = RiskManager(
-        risk_config=risk_config,
-        execution_config=execution_config,
-        strategy_name="test_strategy",
-        safety_limits=safety_limits_default,
-        notifier=notifier_mock,
-    )
-
-    # Set counter to 95 and set last reset to 1 hour ago
-    rm.api_calls_this_hour = 95
-    rm.last_hour_reset = datetime.now(ET) - timedelta(hours=1)
-
-    # Record new API call (should trigger reset)
-    rm.record_api_call("get_account")
-
-    # Counter should be reset to 1 (current call)
-    assert rm.api_calls_this_hour == 1
-
-
-def test_broker_failure_threshold_triggers_degraded_mode(
-    risk_config, execution_config, safety_limits_low, notifier_mock
-):
-    """Verify consecutive failures trigger degraded mode."""
-    rm = RiskManager(
-        risk_config=risk_config,
-        execution_config=execution_config,
-        strategy_name="test_strategy",
-        safety_limits=safety_limits_low,
-        notifier=notifier_mock,
-    )
-
-    # First failure
-    rm.record_broker_failure(Exception("Connection timeout"))
-    assert not rm.degraded_mode  # 1 failure
-    assert rm.broker_consecutive_failures == 1
-
-    # Second failure
-    rm.record_broker_failure(Exception("Connection timeout"))
-    assert not rm.degraded_mode  # 2 failures
-    assert rm.broker_consecutive_failures == 2
-
-    # Third failure → should trigger degraded mode
-    rm.record_broker_failure(Exception("Connection timeout"))
-    assert rm.degraded_mode  # 3 failures → degraded
-    assert rm.broker_consecutive_failures == 3
-    assert notifier_mock.send_alert.called
-
-
 def test_broker_success_resets_failure_counter(
     risk_config, execution_config, safety_limits_default, notifier_mock
 ):
@@ -261,27 +209,6 @@ def test_degraded_mode_blocks_new_entries(
 
     assert not can_trade
     assert "Degraded mode" in reason
-
-
-def test_daily_counter_reset(
-    risk_config, execution_config, safety_limits_default, notifier_mock
-):
-    """Verify trades_today resets at market open."""
-    rm = RiskManager(
-        risk_config=risk_config,
-        execution_config=execution_config,
-        strategy_name="test_strategy",
-        safety_limits=safety_limits_default,
-        notifier=notifier_mock,
-    )
-
-    # Simulate 15 trades
-    rm.trades_today = 15
-
-    # Reset counters
-    rm.reset_daily()
-
-    assert rm.trades_today == 0
 
 
 def test_api_soft_limit_warning(

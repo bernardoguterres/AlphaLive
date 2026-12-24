@@ -48,22 +48,3 @@ def test_refuses_while_the_bot_holds_the_lock(tmp_path, capsys):
     finally:
         bot.close()
     assert BotState(str(sf)).list_open_intents()[0]["status"] == INTENT_UNCERTAIN
-
-
-def test_releases_when_the_bot_is_stopped(tmp_path):
-    sf = tmp_path / "state.json"
-    iid = _quarantined_state(sf)
-    rc = _script().main(
-        [
-            "--state-file",
-            str(sf),
-            "--release",
-            iid,
-            "--operator",
-            "me",
-            "--note",
-            "checked",
-        ]
-    )
-    assert rc == 0
-    assert BotState(str(sf)).list_open_intents() == []

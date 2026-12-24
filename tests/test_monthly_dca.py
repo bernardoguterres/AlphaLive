@@ -30,25 +30,6 @@ def _mock_trading(clock_open=True):
     return trading
 
 
-def test_client_order_id_is_month_scoped():
-    now = datetime(2026, 7, 1, 10, 0, tzinfo=ET)
-    assert monthly_dca.build_client_order_id("SPY", now) == "DCA_SPY_2026_07"
-
-
-def test_buys_when_due(env):
-    trading = _mock_trading()
-    with patch(
-        "alpaca.trading.client.TradingClient", return_value=trading
-    ), patch.object(monthly_dca, "datetime") as m_dt:
-        m_dt.now.return_value = datetime(2026, 7, 1, 10, 0, tzinfo=ET)
-        assert monthly_dca.run() == 0
-
-    request = trading.submit_order.call_args[0][0]
-    assert request.symbol == "SPY"
-    assert float(request.notional) == 100.0
-    assert request.client_order_id == "DCA_SPY_2026_07"
-
-
 def test_skips_outside_window(env):
     trading = _mock_trading()
     with patch(

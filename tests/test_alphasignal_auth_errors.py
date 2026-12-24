@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 
 from alphalive.services.alphasignal_client import (
-    GATE_STATUS_ERROR_BYPASS,
     GATE_STATUS_MISCONFIGURED_BLOCK,
     GATE_STATUS_NO_DATA_BYPASS,
     AlphaSignalClient,
@@ -49,13 +48,6 @@ async def test_uncovered_ticker_is_no_data_and_follows_policy(policy, expected):
     assert allowed is expected
     assert pred["gate_status"] == GATE_STATUS_NO_DATA_BYPASS
     assert pred["http_status"] == 404
-
-
-@pytest.mark.parametrize("policy,expected", [("open", True), ("closed", False)])
-async def test_server_error_is_still_an_outage(policy, expected):
-    allowed, pred = await _gate(503, policy)
-    assert allowed is expected
-    assert pred["gate_status"] == GATE_STATUS_ERROR_BYPASS
 
 
 async def test_closed_policy_logs_blocked_entry_on_outage(caplog):

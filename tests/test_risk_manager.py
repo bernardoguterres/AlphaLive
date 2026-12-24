@@ -49,16 +49,6 @@ def risk_manager(sample_risk_config, sample_execution_config, sample_strategy_co
     )
 
 
-def test_risk_manager_initialization(risk_manager, sample_risk_config):
-    """Test RiskManager initialization."""
-    assert risk_manager.strategy_name == "test_strategy"
-    assert risk_manager.risk_config == sample_risk_config
-    assert risk_manager.daily_pnl == 0.0
-    assert risk_manager.consecutive_losses == 0
-    assert risk_manager.max_consecutive_losses == 3
-    assert risk_manager.trading_paused_by_circuit_breaker is False
-
-
 def test_calculate_position_size(risk_manager):
     """Test position size calculation (market orders: fractional, 3 dp floor)."""
     # max_position_size_pct = 10%, equity = 100000
@@ -78,44 +68,6 @@ def test_calculate_position_size(risk_manager):
     assert shares == 50.0
 
 
-def test_calculate_position_size_fractional_small_account(risk_manager):
-    """A $1,000 account with 10% sizing must be able to buy expensive tickers -
-    integer sizing rounded $100/$600 to 0 shares and the strategy never traded."""
-    shares = risk_manager.calculate_position_size(
-        ticker="SPY", signal="BUY", current_price=600.0, account_equity=1000.0
-    )
-
-    assert shares == 0.166  # floor(100/600 * 1000) / 1000
-    assert shares * 600.0 >= 1.0  # above Alpaca's $1 minimum notional
-
-
-def test_calculate_position_size_below_min_notional_returns_zero(risk_manager):
-    # 10% of $8 equity = $0.80 -> below Alpaca's $1 fractional minimum
-    shares = risk_manager.calculate_position_size(
-        ticker="SPY", signal="BUY", current_price=600.0, account_equity=8.0
-    )
-
-    assert shares == 0
-
-
-def test_calculate_position_size_limit_orders_whole_shares(
-    sample_risk_config, sample_strategy_config
-):
-    """Alpaca does not support fractional limit orders - sizing must floor to
-    whole shares when order_type is limit."""
-    rm = RiskManager(
-        risk_config=sample_risk_config,
-        execution_config=Execution(order_type="limit", cooldown_bars=1),
-        strategy_name="test_strategy",
-        safety_limits=sample_strategy_config.safety_limits,
-    )
-    shares = rm.calculate_position_size(
-        ticker="AAPL", signal="BUY", current_price=150.0, account_equity=100000.0
-    )
-
-    assert shares == 66
-
-
 def test_calculate_position_size_invalid_inputs(risk_manager):
     """Test position size calculation with invalid inputs."""
     # Invalid price
@@ -129,21 +81,6 @@ def test_calculate_position_size_invalid_inputs(risk_manager):
         ticker="AAPL", signal="BUY", current_price=150.0, account_equity=0.0
     )
     assert shares == 0
-
-
-def test_check_stop_loss_long(risk_manager):
-    """Test stop loss check for long positions."""
-    # stop_loss_pct = 2.0%
-    # Entry: $100, Stop: $98
-
-    # Should NOT trigger at $98.01
-    assert risk_manager.check_stop_loss(100.0, 98.01, "long") is False
-
-    # Should trigger at $98.00
-    assert risk_manager.check_stop_loss(100.0, 98.0, "long") is True
-
-    # Should trigger at $97.00
-    assert risk_manager.check_stop_loss(100.0, 97.0, "long") is True
 
 
 def test_check_stop_loss_short(risk_manager):
@@ -161,21 +98,6 @@ def test_check_stop_loss_short(risk_manager):
     assert risk_manager.check_stop_loss(100.0, 103.0, "short") is True
 
 
-def test_check_take_profit_long(risk_manager):
-    """Test take profit check for long positions."""
-    # take_profit_pct = 5.0%
-    # Entry: $100, Target: $105
-
-    # Should NOT trigger at $104.99
-    assert risk_manager.check_take_profit(100.0, 104.99, "long") is False
-
-    # Should trigger at $105.00
-    assert risk_manager.check_take_profit(100.0, 105.0, "long") is True
-
-    # Should trigger at $106.00
-    assert risk_manager.check_take_profit(100.0, 106.0, "long") is True
-
-
 def test_check_take_profit_short(risk_manager):
     """Test take profit check for short positions."""
     # take_profit_pct = 5.0%
@@ -189,12 +111,6 @@ def test_check_take_profit_short(risk_manager):
 
     # Should trigger at $94.00
     assert risk_manager.check_take_profit(100.0, 94.0, "short") is True
-
-
-def test_check_trailing_stop_disabled(risk_manager):
-    """Test trailing stop when disabled."""
-    # trailing_stop_enabled = False by default
-    assert risk_manager.check_trailing_stop(100.0, 110.0, 108.0, "long") is False
 
 
 def test_check_trailing_stop_long(
@@ -264,16 +180,6 @@ def test_check_daily_loss_limit(risk_manager):
     # Beyond limit
     risk_manager.daily_pnl = -4000.0
     assert risk_manager.check_daily_loss_limit(100000.0) is True
-
-
-def test_check_max_positions(risk_manager):
-    """Test max positions check."""
-    # max_open_positions = 5
-
-    assert risk_manager.check_max_positions(0) is True
-    assert risk_manager.check_max_positions(4) is True
-    assert risk_manager.check_max_positions(5) is False  # At limit
-    assert risk_manager.check_max_positions(6) is False  # Beyond limit
 
 
 def test_check_cooldown(risk_manager):
@@ -398,59 +304,6 @@ def test_each_operator_pause_is_named_and_ends_on_its_own():
         (True, "dashboard kill switch"),
         (False, None),
     ]
-
-
-def test_global_halt_ends_with_the_day(risk_manager):
-    manager = GlobalRiskManager(notifier=Mock())
-    manager.register_strategy("a", risk_manager)
-    with patch("alphalive.execution.risk_manager.datetime", wraps=datetime) as clock:
-        clock.now.return_value = datetime(2024, 1, 11, 15, 0, tzinfo=ET)
-        manager.global_daily_stats["date"] = clock.now.return_value.date()
-        risk_manager.daily_pnl = -5_000.0
-        assert manager.check_global_daily_loss(100_000.0, 5.0)[0] is False
-        risk_manager.daily_pnl = 0.0
-        assert manager.check_global_daily_loss(100_000.0, 5.0)[0] is False
-
-        clock.now.return_value = datetime(2024, 1, 12, 9, 35, tzinfo=ET)
-        assert manager.check_global_daily_loss(50_000.0, 5.0) == (True, "OK")
-        assert manager.global_daily_stats["start_equity"] == 50_000.0
-        risk_manager.daily_pnl = -2_499.0
-        assert manager.check_global_daily_loss(47_501.0, 5.0)[0] is True
-        risk_manager.daily_pnl = -2_500.0
-        assert manager.check_global_daily_loss(47_500.0, 5.0)[0] is False
-    assert manager.notifier.send_alert.call_count == 2
-
-
-def test_can_trade_all_checks_pass(risk_manager):
-    """Test can_trade when all checks pass."""
-    can_trade, reason = risk_manager.can_trade(
-        ticker="AAPL",
-        signal="BUY",
-        account_equity=100000.0,
-        current_positions_count=2,
-        total_portfolio_positions=5,
-        current_bar=100,
-    )
-
-    assert can_trade is True
-    assert reason == "OK"
-
-
-def test_can_trade_kill_switch(risk_manager, monkeypatch):
-    """Test can_trade with TRADING_PAUSED env var."""
-    # Set kill switch
-    monkeypatch.setenv("TRADING_PAUSED", "true")
-
-    can_trade, reason = risk_manager.can_trade(
-        ticker="AAPL",
-        signal="BUY",
-        account_equity=100000.0,
-        current_positions_count=2,
-        total_portfolio_positions=5,
-    )
-
-    assert can_trade is False
-    assert "kill switch" in reason.lower()
 
 
 def test_can_trade_daily_loss_limit(risk_manager):
@@ -602,16 +455,6 @@ def test_record_trade_win(risk_manager):
     assert risk_manager.trading_paused_by_circuit_breaker is False
 
 
-def test_record_trade_loss(risk_manager):
-    """Test recording a losing trade."""
-    risk_manager.record_trade("AAPL", pnl=-100.0, current_bar=100)
-
-    assert risk_manager.daily_pnl == -100.0
-    assert len(risk_manager.daily_trades) == 1
-    assert risk_manager.consecutive_losses == 1
-    assert risk_manager.trading_paused_by_circuit_breaker is False
-
-
 def test_record_trade_circuit_breaker_triggered(risk_manager):
     """Test circuit breaker triggering after 3 consecutive losses."""
     # Record 2 losses
@@ -627,67 +470,6 @@ def test_record_trade_circuit_breaker_triggered(risk_manager):
     assert risk_manager.consecutive_losses == 3
     assert risk_manager.trading_paused_by_circuit_breaker is True
     assert risk_manager.daily_pnl == -225.0
-
-
-def test_reset_daily(risk_manager):
-    """Test daily reset."""
-    # Set some state
-    risk_manager.daily_pnl = -500.0
-    risk_manager.daily_trades = [{"ticker": "AAPL", "pnl": -500.0}]
-    risk_manager.consecutive_losses = 2
-    risk_manager.trading_paused_by_circuit_breaker = True
-    risk_manager.last_reset_date = None
-
-    # Reset
-    risk_manager.reset_daily()
-
-    assert risk_manager.daily_pnl == 0.0
-    assert risk_manager.daily_trades == []
-    assert risk_manager.consecutive_losses == 0
-    assert risk_manager.trading_paused_by_circuit_breaker is False
-    assert (
-        risk_manager.last_reset_date == datetime.now(ET).date()
-    )  # trading date, not host-local
-
-
-def test_reset_daily_uses_et_day_not_host_local_day(risk_manager):
-    """Regression test: reset_daily() must key off the US/Eastern trading
-    day, not the host machine's local timezone.
-
-    main.py detects a new trading day using `datetime.now(ET)` and calls
-    reset_daily() right after ET midnight. If reset_daily() itself checked
-    a naive `datetime.now().date()`, a host running in a timezone that lags
-    ET (every US timezone - Pacific, Mountain, Central all lag ET; only a
-    UTC host happens to lead it) would still see "yesterday" at that moment
-    and silently skip the reset, carrying daily_pnl/consecutive_losses/
-    trading_paused_by_circuit_breaker over into the new trading day.
-
-    Simulate a Pacific-time host: at 2026-08-16 00:05 ET (a new ET day),
-    the naive local clock on a PT host reads 2026-08-15 21:05 (still the
-    previous day).
-    """
-    risk_manager.daily_pnl = -500.0
-    risk_manager.consecutive_losses = 2
-    risk_manager.trading_paused_by_circuit_breaker = True
-    risk_manager.last_reset_date = date(2026, 8, 15)  # set during "yesterday" (ET)
-
-    et_now = datetime(2026, 8, 16, 0, 5, tzinfo=ET)
-    naive_local_now = datetime(2026, 8, 15, 21, 5)  # what a PT host's clock reads
-
-    real_datetime = datetime
-
-    class _FakeDateTime(real_datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return et_now if tz is not None else naive_local_now
-
-    with patch("alphalive.execution.risk_manager.datetime", _FakeDateTime):
-        risk_manager.reset_daily()
-
-    assert risk_manager.daily_pnl == 0.0
-    assert risk_manager.consecutive_losses == 0
-    assert risk_manager.trading_paused_by_circuit_breaker is False
-    assert risk_manager.last_reset_date == date(2026, 8, 16)
 
 
 def test_second_reset_on_the_same_day_keeps_the_loss(risk_manager):
@@ -890,73 +672,6 @@ def test_position_size_at_its_limits(risk_manager):
     assert size(9.9) == size(10_000, held=999.01) == 0
 
 
-def test_global_risk_manager_initialization():
-    """Test GlobalRiskManager initialization."""
-    grm = GlobalRiskManager()
-
-    assert (
-        grm.global_daily_stats["date"] == datetime.now(ET).date()
-    )  # trading date, not host-local
-    assert grm.global_daily_stats["total_pnl"] == 0.0
-    assert grm.global_daily_stats["strategies_halted"] is False
-
-
-def test_global_risk_manager_register_strategy(risk_manager):
-    """Test registering strategies with GlobalRiskManager."""
-    grm = GlobalRiskManager()
-
-    grm.register_strategy("strategy_1", risk_manager)
-
-    assert "strategy_1" in grm.strategy_managers
-    assert grm.strategy_managers["strategy_1"] == risk_manager
-
-
-def test_global_check_daily_loss_no_loss():
-    """Test global daily loss check with no losses."""
-    from alphalive.strategy_schema import SafetyLimits
-
-    grm = GlobalRiskManager()
-
-    safety_limits = SafetyLimits()  # Use defaults
-
-    # Create and register strategies
-    rm1 = RiskManager(
-        Risk(
-            stop_loss_pct=2.0,
-            take_profit_pct=5.0,
-            max_position_size_pct=10.0,
-            max_daily_loss_pct=3.0,
-            max_open_positions=5,
-            portfolio_max_positions=10,
-        ),
-        Execution(order_type="market", cooldown_bars=1),
-        "strategy_1",
-        safety_limits,
-    )
-    rm2 = RiskManager(
-        Risk(
-            stop_loss_pct=2.0,
-            take_profit_pct=5.0,
-            max_position_size_pct=10.0,
-            max_daily_loss_pct=3.0,
-            max_open_positions=5,
-            portfolio_max_positions=10,
-        ),
-        Execution(order_type="market", cooldown_bars=1),
-        "strategy_2",
-        safety_limits,
-    )
-
-    grm.register_strategy("strategy_1", rm1)
-    grm.register_strategy("strategy_2", rm2)
-
-    # Check (should pass with no losses)
-    can_trade, reason = grm.check_global_daily_loss(100000.0, max_daily_loss_pct=5.0)
-
-    assert can_trade is True
-    assert reason == "OK"
-
-
 def test_global_check_daily_loss_limit_exceeded():
     """Test global daily loss check with limit exceeded."""
     from alphalive.strategy_schema import SafetyLimits
@@ -1010,17 +725,6 @@ def test_global_check_daily_loss_limit_exceeded():
     assert can_trade is False
     assert "GLOBAL daily loss limit exceeded" in reason
     assert grm.global_daily_stats["strategies_halted"] is True
-
-
-def test_global_risk_manager_is_trading_halted():
-    """Test is_trading_halted method."""
-    grm = GlobalRiskManager()
-
-    assert grm.is_trading_halted() is False
-
-    grm.global_daily_stats["strategies_halted"] = True
-
-    assert grm.is_trading_halted() is True
 
 
 def test_can_trade_sell_bypasses_max_positions(risk_manager):

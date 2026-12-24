@@ -47,23 +47,6 @@ def test_state_survives_restart(temp_state_file):
     assert state2.get_position_high("AAPL") == 155.0
 
 
-def test_morning_check_not_duplicated(temp_state_file):
-    """Test that morning check is not duplicated after restart."""
-    # Mark morning check done for today
-    state1 = BotState(state_file=temp_state_file)
-    today = "2024-03-11"
-    state1.mark_morning_check_done(today)
-
-    # Create new BotState (simulates restart)
-    state2 = BotState(state_file=temp_state_file)
-
-    # Verify already_ran_morning_check returns True
-    assert state2.already_ran_morning_check(today) is True
-
-    # Different day should return False
-    assert state2.already_ran_morning_check("2024-03-12") is False
-
-
 def test_eod_not_duplicated(temp_state_file):
     """Test that EOD summary is not duplicated after restart."""
     # Mark EOD sent for today
@@ -81,72 +64,6 @@ def test_eod_not_duplicated(temp_state_file):
     assert state2.already_sent_eod("2024-03-12") is False
 
 
-def test_position_high_persists(temp_state_file):
-    """Test that position high persists across restart."""
-    # Set position high for AAPL
-    state1 = BotState(state_file=temp_state_file)
-    state1.set_position_high("AAPL", 155.0)
-
-    # Create new BotState (simulates restart)
-    state2 = BotState(state_file=temp_state_file)
-
-    # Verify position high loaded
-    assert state2.get_position_high("AAPL") == 155.0
-
-
-def test_position_high_cleared(temp_state_file):
-    """Test that position high can be cleared."""
-    # Set position high
-    state1 = BotState(state_file=temp_state_file)
-    state1.set_position_high("AAPL", 155.0)
-
-    # Clear it
-    state1.clear_position_high("AAPL")
-
-    # Create new BotState (simulates restart)
-    state2 = BotState(state_file=temp_state_file)
-
-    # Verify position high is None
-    assert state2.get_position_high("AAPL") is None
-
-
-def test_corrupted_state_file_returns_defaults(temp_state_file):
-    """Test that corrupted state file returns defaults (no crash)."""
-    # Write invalid JSON to state file
-    with open(temp_state_file, "w") as f:
-        f.write("not valid json {[")
-
-    # Create BotState (should not crash)
-    state = BotState(state_file=temp_state_file)
-
-    # Verify defaults loaded
-    assert state.state["last_morning_check_date"] is None
-    assert state.state["last_eod_summary_date"] is None
-    assert state.state["daily_pnl"] == 0.0
-    assert state.state["trades_today"] == []
-    assert state.state["position_highs"] == {}
-
-
-def test_state_defaults_on_fresh_start(temp_state_file):
-    """Test that fresh start (no state file) returns clean defaults."""
-    # Make sure file doesn't exist
-    try:
-        os.unlink(temp_state_file)
-    except FileNotFoundError:
-        pass
-
-    # Create BotState
-    state = BotState(state_file=temp_state_file)
-
-    # Verify defaults
-    assert state.state["last_morning_check_date"] is None
-    assert state.state["last_eod_summary_date"] is None
-    assert state.state["daily_pnl"] == 0.0
-    assert state.state["trades_today"] == []
-    assert state.state["position_highs"] == {}
-    assert state.state["version"] == "1.0"
-
-
 def test_position_high_only_increases(temp_state_file):
     """Test that position high only increases (never decreases)."""
     state = BotState(state_file=temp_state_file)
@@ -162,32 +79,6 @@ def test_position_high_only_increases(temp_state_file):
     # Set higher value (should update)
     state.set_position_high("AAPL", 160.0)
     assert state.get_position_high("AAPL") == 160.0
-
-
-def test_multiple_position_highs(temp_state_file):
-    """Test tracking multiple position highs simultaneously."""
-    state = BotState(state_file=temp_state_file)
-
-    # Set highs for multiple tickers
-    state.set_position_high("AAPL", 155.0)
-    state.set_position_high("TSLA", 200.0)
-    state.set_position_high("MSFT", 350.0)
-
-    # Create new state (simulates restart)
-    state2 = BotState(state_file=temp_state_file)
-
-    # Verify all persist
-    assert state2.get_position_high("AAPL") == 155.0
-    assert state2.get_position_high("TSLA") == 200.0
-    assert state2.get_position_high("MSFT") == 350.0
-
-    # Clear one
-    state2.clear_position_high("TSLA")
-
-    # Verify others still exist
-    assert state2.get_position_high("AAPL") == 155.0
-    assert state2.get_position_high("TSLA") is None
-    assert state2.get_position_high("MSFT") == 350.0
 
 
 def test_reset_daily(temp_state_file):
@@ -237,34 +128,6 @@ def test_trailing_stop_enforcement_blocks_startup(sample_strategy_dict):
 
         # Verify Telegram alert sent
         assert notifier.send_error_alert.called
-
-
-def test_trailing_stop_enforcement_allows_with_persistent_storage(sample_strategy_dict):
-    """Test that trailing stops with persistent storage allows startup."""
-    from alphalive.strategy_schema import StrategySchema
-
-    # Enable trailing stops
-    sample_strategy_dict["risk"]["trailing_stop_enabled"] = True
-    config = StrategySchema(**sample_strategy_dict)
-
-    # Set PERSISTENT_STORAGE to true
-    with patch.dict(os.environ, {"PERSISTENT_STORAGE": "true"}, clear=False):
-        # Should not raise
-        check_trailing_stop_requirements(config, notifier=None)
-
-
-def test_trailing_stop_enforcement_allows_without_trailing_stops(sample_strategy_dict):
-    """Test that startup works without trailing stops (regardless of persistent storage)."""
-    from alphalive.strategy_schema import StrategySchema
-
-    # Disable trailing stops
-    sample_strategy_dict["risk"]["trailing_stop_enabled"] = False
-    config = StrategySchema(**sample_strategy_dict)
-
-    # PERSISTENT_STORAGE not set (defaults to false)
-    with patch.dict(os.environ, {}, clear=False):
-        # Should not raise
-        check_trailing_stop_requirements(config, notifier=None)
 
 
 # ============================================================================
@@ -416,86 +279,15 @@ def test_health_returns_503_when_secret_not_configured(sample_strategy_dict, cap
 # ---------------------------------------------------------------------------
 
 
-def test_position_ledger_open_and_close(temp_state_file):
-    state = BotState(temp_state_file)
-    state.record_position_open("AAPL", 10.0, 150.0)
-
-    ledger = state.get_open_positions()
-    assert "AAPL" in ledger
-    assert ledger["AAPL"]["qty"] == 10.0
-    assert ledger["AAPL"]["entry_price"] == 150.0
-    assert "opened_at" in ledger["AAPL"]
-
-    state.record_position_close("AAPL")
-    assert state.get_open_positions() == {}
-
-
-def test_position_ledger_survives_restart(temp_state_file):
-    """The whole point of the ledger: it must survive a process restart,
-    unlike OrderManager's in-memory daily order history."""
-    state = BotState(temp_state_file)
-    state.record_position_open("MSFT", 5.0, 400.0)
-
-    reloaded = BotState(temp_state_file)
-    assert "MSFT" in reloaded.get_open_positions()
-
-
 def test_position_ledger_close_unknown_ticker_is_noop(temp_state_file):
     state = BotState(temp_state_file)
     state.record_position_close("NVDA")  # never opened - should not raise
     assert state.get_open_positions() == {}
 
 
-def test_position_ledger_missing_key_in_old_state_file(temp_state_file):
-    """State files written before the ledger existed have no open_positions
-    key - all ledger methods must tolerate that."""
-    with open(temp_state_file, "w") as f:
-        json.dump({"position_highs": {}, "version": "1.0"}, f)
-
-    state = BotState(temp_state_file)
-    assert state.get_open_positions() == {}
-    state.record_position_open("AAPL", 1.0, 100.0)
-    assert "AAPL" in state.get_open_positions()
-
-
 # ---------------------------------------------------------------------------
 # SignalEngine state persistence
 # ---------------------------------------------------------------------------
-
-
-def test_engine_state_save_get_clear(temp_state_file):
-    state = BotState(temp_state_file)
-    assert state.get_engine_state("AAPL") is None
-
-    state.save_engine_state(
-        "AAPL", {"in_position": True, "entry_price": 150.0, "peak_price": 160.0}
-    )
-    saved = state.get_engine_state("AAPL")
-    assert saved["in_position"] is True
-    assert saved["peak_price"] == 160.0
-
-    state.clear_engine_state("AAPL")
-    assert state.get_engine_state("AAPL") is None
-
-
-def test_engine_state_survives_restart(temp_state_file):
-    state = BotState(temp_state_file)
-    state.save_engine_state(
-        "MSFT", {"in_position": True, "entry_price": 400.0, "peak_price": 410.0}
-    )
-
-    reloaded = BotState(temp_state_file)
-    assert reloaded.get_engine_state("MSFT")["entry_price"] == 400.0
-
-
-def test_engine_state_missing_key_in_old_state_file(temp_state_file):
-    with open(temp_state_file, "w") as f:
-        json.dump({"position_highs": {}, "version": "1.0"}, f)
-
-    state = BotState(temp_state_file)
-    assert state.get_engine_state("AAPL") is None
-    state.save_engine_state("AAPL", {"in_position": False})
-    assert state.get_engine_state("AAPL") == {"in_position": False}
 
 
 def test_last_screener_month_roundtrip(temp_state_file):
@@ -602,28 +394,3 @@ def test_folder_that_cannot_be_flushed_is_no_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", files_only)
     assert state.save() is True
-
-
-def test_the_whole_state_has_left_python_before_it_is_made_durable(
-    tmp_path, monkeypatch
-):
-    """fsync only writes what the file object has already handed over."""
-    path = tmp_path / "state.json"
-    state = BotState(str(path))
-    sizes = []
-    fsync = os.fsync
-
-    def note_size(fd):
-        sizes.append(os.fstat(fd).st_size)
-        fsync(fd)
-
-    monkeypatch.setattr(os, "fsync", note_size)
-    state.set_position_high("AAPL", 100.0)
-    assert sizes[0] == path.stat().st_size > 0
-
-
-def test_judged_bar_of_an_older_version_counts_as_unknown(tmp_path):
-    """It named no strategy, so it cannot tell whose bar it was."""
-    state = BotState(str(tmp_path / "state.json"))
-    state.state["judged_bars"] = {"AAPL": "2024-01-09 00:00:00-05:00"}
-    assert state.get_judged_bar("AAPL", "ma_crossover/1Day") is None

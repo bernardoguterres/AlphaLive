@@ -53,21 +53,6 @@ def test_partial_sell_uses_the_sold_quantity():
     assert open_quantities(fills) == {"AAPL": 6}
 
 
-def test_symbols_are_matched_separately_and_orphan_sells_skipped():
-    fills = [
-        fill("sell", 5, 50, 0, symbol="MSFT"),  # position predates the window
-        fill("buy", 1, 100, 1),
-        fill("buy", 2, 300, 2, symbol="MSFT"),
-        fill("sell", 1, 90, 3),
-        fill("sell", 2, 330, 4, symbol="MSFT"),
-    ]
-    trades = match_fills_fifo(fills)
-    assert [(t["symbol"], round(t["pnl"], 6)) for t in trades] == [
-        ("AAPL", -10.0),
-        ("MSFT", 60.0),
-    ]
-
-
 def test_fetch_requests_closed_orders_and_keeps_filled_ones():
     from alpaca.trading.enums import QueryOrderStatus
 

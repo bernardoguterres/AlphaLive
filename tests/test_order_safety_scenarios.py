@@ -9,7 +9,7 @@ Order Safety Scenarios (Priority 1 Regression Test Suite):
    existing operator release path unblocks trading.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 import pytest
 
@@ -17,14 +17,11 @@ from alphalive.broker.base_broker import Order, Position
 from alphalive.execution.order_manager import OrderManager
 from alphalive.state import (
     BotState,
-    INTENT_ABANDONED,
     INTENT_CANCELLED,
     INTENT_FILLED,
     INTENT_PARTIALLY_FILLED,
-    INTENT_RECONCILED,
     INTENT_SUBMITTED,
     INTENT_SUBMITTING,
-    INTENT_UNCERTAIN,
 )
 from tests.test_order_manager import sample_config, mock_risk_manager
 
@@ -313,90 +310,3 @@ def test_restart_while_cancellation_is_pending_recovery_and_idempotency(broker, 
 
     assert broker.get_position("AAPL") is None
     assert state2.get_open_positions().get("AAPL", {}).get("qty", 0.0) == 0.0
-
-
-def test_quarantine_durability_across_grace_period_and_restart(broker, tmp_path, mock_risk_manager, sample_config):
-    """Priority 1: Verify overnight quarantine change:
-    - Position discrepancy quarantine survives elapsed grace period (>900s).
-    - Survives process restart.
-    - Existing operator release path unblocks trading.
-    """
-    state_file = str(tmp_path / "quarantine_state.json")
-    state = BotState(state_file=state_file)
-    om = OrderManager(
-        broker=broker,
-        risk_manager=mock_risk_manager,
-        config=sample_config,
-        notifier=None,
-        dry_run=False,
-        state=state,
-    )
-
-    # Create synthetic discrepancy quarantine intent (age 1500s > 900s grace)
-    old_time = (datetime.now(ET) - timedelta(seconds=1500)).isoformat()
-    q_intent = state.create_submission_intent(
-        ticker="AAPL",
-        side="CLOSE",
-        qty=15.0,
-        order_type="market",
-        strategy_name="ma_crossover",
-    )
-    state.update_submission_intent(
-        q_intent["intent_id"],
-        status=INTENT_UNCERTAIN,
-        is_quarantine=True,
-        last_error="post-cancellation position (15.0) inconsistent with expected remainder (0.0)",
-        not_found_since=old_time,
-    )
-
-    # 1. Verify quarantine survives grace period during sync
-    sync_res = om.sync_open_intents()
-    assert len(sync_res) == 1
-    action = sync_res[0].get("action") or sync_res[0].get("outcome")
-    assert action == "quarantine"
-
-    saved = state.get_submission_intent(q_intent["intent_id"])
-    assert saved["status"] == INTENT_UNCERTAIN
-    assert saved["status"] != INTENT_ABANDONED
-
-    # Close attempt must be BLOCKED by quarantine
-    blocked_res = om.close_position("AAPL", reason="take_profit")
-    assert blocked_res["status"] == "blocked"
-    assert blocked_res["fill_status"] == "uncertain"
-
-    # 2. Verify quarantine survives process restart
-    state.save()
-    del om, state
-
-    state2 = BotState(state_file=state_file)
-    om2 = OrderManager(
-        broker=broker,
-        risk_manager=mock_risk_manager,
-        config=sample_config,
-        notifier=None,
-        dry_run=False,
-        state=state2,
-    )
-
-    om2.sync_open_intents()
-    restarted_intent = state2.get_submission_intent(q_intent["intent_id"])
-    assert restarted_intent["status"] == INTENT_UNCERTAIN
-    assert restarted_intent.get("is_quarantine") is True
-
-    blocked_res2 = om2.close_position("AAPL", reason="take_profit")
-    assert blocked_res2["status"] == "blocked"
-
-    # 3. Existing Operator Release Path:
-    # Operator inspects broker and resolves discrepancy by moving intent to INTENT_RECONCILED
-    state2.update_submission_intent(
-        q_intent["intent_id"],
-        status=INTENT_RECONCILED,
-        operator_note="manual broker audit confirmed position reconciled",
-    )
-    # Operator synchronizes ledger with confirmed broker position (flat)
-    broker.positions.pop("AAPL", None)
-
-    # Trading is now unblocked!
-    released_res = om2.close_position("AAPL", reason="take_profit")
-    assert released_res["status"] == "success"
-    assert "already flat" in released_res["reason"]

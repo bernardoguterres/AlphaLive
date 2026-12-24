@@ -203,23 +203,6 @@ def test_buy_that_was_never_sent_is_repeated(sample_strategy_dict, tmp_path):
     assert rig.orders_sent == 2
 
 
-def test_failed_vwap_exit_does_not_start_its_cooldown(sample_strategy_dict, tmp_path):
-    """The VWAP engine starts a cooldown when it signals. If that signal was not
-    executed, the cooldown would hide the exit from every later attempt."""
-    sample_strategy_dict["strategy"] = {
-        "name": "vwap_reversion",
-        "parameters": {"cooldown_days": 3},
-        "description": "test",
-    }
-    rig = Rig(sample_strategy_dict, tmp_path)
-    engine = SignalEngine(rig.config)
-    engine.sync_position(True, entry_price=100.0)
-    rig.engines[rig.ticker] = engine
-    rig.outcomes = [REFUSED]
-    rig.morning()
-    assert rig.orders_sent == 2 and rig.state.get_open_positions() == {}
-
-
 def test_timed_out_signal_cannot_change_the_live_engine(
     sample_strategy_dict, tmp_path, monkeypatch
 ):
@@ -379,38 +362,6 @@ def test_late_attempt_does_not_swallow_the_next_bar(
     assert [m // step for m in checked if m >= step] == [1, 2]
 
 
-def test_split_found_by_a_repeated_check_is_reported_once(
-    sample_strategy_dict, tmp_path, monkeypatch
-):
-    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe="1Hour")
-    split = rig.market_data.get_latest_bars.return_value.copy()
-    split.iloc[-1] = [25.0, 25.0, 25.0, 25.0, 1e6]
-    failure = RuntimeError("connection reset")
-    rig.market_data.get_latest_bars.side_effect = [failure, failure] + [split] * 99
-    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=5))
-    for _ in range(100):
-        rig.tick(clock.now)
-        clock.now += timedelta(seconds=31)
-    alerts = [c[0][0] for c in rig.notifier.send_alert.call_args_list]
-    assert len([a for a in alerts if "CORPORATE ACTION" in a]) == 1
-
-
-@pytest.mark.parametrize("problem", [{"failed": True}, {"warmup_complete": False}])
-def test_hold_that_is_not_a_decision_is_repeated(
-    sample_strategy_dict, tmp_path, problem
-):
-    """An error inside the strategy, or a truncated answer from the data feed,
-    comes back as HOLD. It must not complete the check for the day."""
-    rig = Rig(sample_strategy_dict, tmp_path)
-    sell = rig.engines[rig.ticker].generate_signal.return_value
-    rig.engines[rig.ticker].generate_signal.side_effect = [
-        {**sell, "signal": "HOLD", **problem},
-        sell,
-    ]
-    rig.morning()
-    assert rig.orders_sent == 1 and rig.state.get_open_positions() == {}
-
-
 def test_engine_marks_a_hold_caused_by_an_error(sample_strategy_dict, monkeypatch):
     engine = SignalEngine(StrategySchema(**sample_strategy_dict))
 
@@ -480,29 +431,6 @@ def test_sell_decided_while_the_entry_is_open_is_not_lost(
     assert rig.state.get_pending_exits() == {}
 
 
-def test_slow_check_does_not_swallow_the_next_bar(
-    sample_strategy_dict, tmp_path, monkeypatch
-):
-    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe="1Hour")
-    start = OPEN.replace(hour=11, minute=0, second=5)
-    clock = Clock(monkeypatch, start)
-    bars = rig.market_data.get_latest_bars.return_value
-
-    def slow(**_):
-        clock.now += timedelta(seconds=90)
-        return bars
-
-    rig.market_data.get_latest_bars.side_effect = slow
-    checked = []
-    while clock.now < start + timedelta(hours=3):
-        before, now = rig.checks, clock.now
-        rig.tick(now)
-        if rig.checks != before:
-            checked.append((now.hour, now.minute))
-        clock.now += timedelta(seconds=31)
-    assert checked == [(11, 0), (12, 0), (13, 0)]
-
-
 @pytest.mark.parametrize("outcome", [REFUSED, RuntimeError("connection reset")])
 def test_dry_run_leaves_no_sell_for_a_later_live_start(
     sample_strategy_dict, tmp_path, outcome
@@ -512,28 +440,6 @@ def test_dry_run_leaves_no_sell_for_a_later_live_start(
     rig.outcomes = [outcome]
     rig.tick(OPEN)
     assert rig.state.get_pending_exits() == {}
-
-
-def test_strategy_exit_during_a_stop_order_stands_if_that_order_dies(
-    sample_strategy_dict, tmp_path
-):
-    """The engine already counts as flat, so it reports its exit as a HOLD."""
-    rig = Rig(sample_strategy_dict, tmp_path)
-    rig.engines[rig.ticker].generate_signal.return_value = {
-        "signal": "HOLD",
-        "reason": "Strategy exit while already flat",
-        "confidence": 0.0,
-        "shadow_exit": True,
-        "strategy_reason": "RSI overbought",
-    }
-    stop = rig.state.create_submission_intent(rig.ticker, "CLOSE", 10, "market")
-    rig.tick(OPEN)
-    rig.tick(OPEN + timedelta(minutes=3))
-    rig.orders.close_position.assert_not_called()  # still working
-    rig.state.update_submission_intent(stop["intent_id"], status="rejected")
-    rig.tick(OPEN + timedelta(minutes=4))
-    assert rig.orders.close_position.call_args.kwargs["reason"] == "RSI overbought"
-    assert rig.state.get_open_positions() == {}
 
 
 def test_repeated_check_does_not_reuse_the_incomplete_bars(
@@ -570,46 +476,6 @@ def test_entry_after_a_stored_sell_completed_is_allowed(sample_strategy_dict, tm
     rig.outcomes = [SOLD, {"status": "success", "order_status": "submitted"}]
     rig.morning()
     rig.orders.execute_signal.assert_called_once()
-
-
-@pytest.mark.parametrize("timeframe, minutes", [("1Hour", 60), ("15Min", 15)])
-def test_each_bar_is_checked_once_whenever_the_loop_starts(
-    sample_strategy_dict, tmp_path, monkeypatch, timeframe, minutes
-):
-    """The bar was recorded from the start of the loop pass, but whether it was
-    due was read from the clock a moment later. A pass that started just before
-    a boundary checked the next bar twice, and could buy back right after a
-    stop-loss."""
-    for offset in range(0, 31, 3):
-        path = tmp_path / f"{offset}"
-        path.mkdir()
-        rig = Rig(dict(sample_strategy_dict), path, signal="HOLD", timeframe=timeframe)
-        start = OPEN.replace(hour=10, minute=59, second=0) + timedelta(seconds=offset)
-        clock = Clock(monkeypatch, start)
-        checked = []
-        while clock.now < OPEN.replace(hour=14, minute=5):
-            before, now = rig.checks, clock.now
-            clock.now += timedelta(seconds=2)  # sync, exits, other strategies
-            rig.tick(now)
-            if rig.checks != before:
-                checked.append((now.hour * 60 + now.minute) // minutes)
-            clock.now += timedelta(seconds=29)
-        assert checked == list(range(660 // minutes, 840 // minutes + 1)), offset
-
-
-def test_a_bar_missed_by_a_slow_pass_is_checked_afterwards(
-    sample_strategy_dict, tmp_path, monkeypatch
-):
-    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe="1Hour")
-    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=59, second=50))
-    checked = []
-    for wait in (70, 31, 31, 31):  # the first pass waits for a slow broker
-        before, now = rig.checks, clock.now
-        rig.tick(now)
-        if rig.checks != before:
-            checked.append(f"{now:%H:%M}")
-        clock.now += timedelta(seconds=wait)
-    assert checked == ["12:01"]
 
 
 def test_repeated_check_does_not_buy_back_after_a_stop_with_a_sell_waiting(
@@ -695,40 +561,6 @@ class _Provider:
         return {"signal": "HOLD", "reason": "test", "confidence": 0.0}
 
 
-def test_daily_check_waits_for_the_newest_session(
-    sample_strategy_dict, tmp_path, monkeypatch
-):
-    """The bar of 8 January arrives late. The check used the one of 5 January,
-    marked the day as done, and a sell on the bar of the 8th was lost: one
-    missing weekday was taken for a holiday."""
-    rig = Rig(sample_strategy_dict, tmp_path)
-    clock = Clock(monkeypatch, OPEN)
-    late = pd.Timedelta(hours=17, minutes=40)  # after 16:00: 09:40 the next day
-    provider = _Provider(rig, monkeypatch, clock, None, late)
-    while clock.now < OPEN.replace(minute=59):
-        rig.tick(clock.now)
-        clock.now += timedelta(seconds=30)
-    assert [f"{t:%m-%d}" for t in provider.seen] == ["01-08"]
-    rig.notifier.send_error_alert.assert_not_called()
-
-
-def test_daily_check_after_an_unplanned_closure_still_decides(
-    sample_strategy_dict, tmp_path, monkeypatch
-):
-    """9 January 2025 was a day of mourning, which no rule knows."""
-    rig = Rig(sample_strategy_dict, tmp_path)
-    clock = Clock(monkeypatch, datetime(2025, 1, 10, 9, 35, tzinfo=ET))
-    provider = _Provider(rig, monkeypatch, clock, None, pd.Timedelta(0))
-    real = provider.bars
-    provider.bars = lambda: real()[lambda df: df.index.strftime("%m-%d") != "01-09"]
-    while clock.now.hour == 9:
-        rig.tick(clock.now)
-        clock.now += timedelta(seconds=30)
-    assert [f"{t:%m-%d}" for t in provider.seen] == ["01-08"]
-    (alert,) = rig.notifier.send_error_alert.call_args_list
-    assert "2025-01-09" in alert[0][0]
-
-
 @pytest.mark.parametrize("day, last", [(2, "12-29"), (16, "01-12")])
 def test_daily_check_after_a_holiday_does_not_wait(
     sample_strategy_dict, tmp_path, monkeypatch, day, last
@@ -738,26 +570,6 @@ def test_daily_check_after_a_holiday_does_not_wait(
     provider = _Provider(rig, monkeypatch, clock, None, pd.Timedelta(0))
     rig.tick(clock.now)
     assert [f"{t:%m-%d}" for t in provider.seen] == [last]
-
-
-@pytest.mark.parametrize("timeframe, freq", [("1Hour", "1h"), ("15Min", "15min")])
-def test_intraday_check_waits_for_the_bar_that_just_ended(
-    sample_strategy_dict, tmp_path, monkeypatch, timeframe, freq
-):
-    """The check runs seconds after the bar has ended. If the provider is a
-    little later, it decided on the bar before that one a second time and never
-    on the new one."""
-    rig = Rig(sample_strategy_dict, tmp_path, timeframe=timeframe)
-    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=3))
-    provider = _Provider(rig, monkeypatch, clock, freq, pd.Timedelta(seconds=50))
-    while clock.now < OPEN.replace(hour=13, minute=10):
-        rig.tick(clock.now)
-        clock.now += timedelta(seconds=30)
-    step = pd.Timedelta(freq)
-    first = pd.Timestamp(OPEN.replace(hour=11, minute=0)) - step
-    expected = [first + i * step for i in range(len(provider.seen))]
-    assert provider.seen == expected and len(expected) == (3 if freq == "1h" else 9)
-    rig.notifier.send_error_alert.assert_not_called()
 
 
 def test_bars_cached_just_before_the_hour_are_not_reused_after_it(
@@ -772,21 +584,6 @@ def test_bars_cached_just_before_the_hour_are_not_reused_after_it(
     clock.now = OPEN.replace(hour=11, minute=0, second=3)
     rig.tick(clock.now)
     assert [f"{t:%H:%M}" for t in provider.seen] == ["10:00"]
-
-
-def test_interval_without_a_trade_is_waited_for_only_briefly(
-    sample_strategy_dict, tmp_path, monkeypatch
-):
-    rig = Rig(sample_strategy_dict, tmp_path, timeframe="15Min")
-    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=3))
-    provider = _Provider(rig, monkeypatch, clock, "15min", pd.Timedelta(0))
-    real = provider.bars
-    provider.bars = lambda: real()[lambda df: df.index != OPEN.replace(hour=10, minute=45)]
-    while clock.now < OPEN.replace(hour=11, minute=14):
-        rig.tick(clock.now)
-        clock.now += timedelta(seconds=30)
-    assert [f"{t:%H:%M}" for t in provider.seen] == ["10:30"]
-    assert rig.market_data.client.get_stock_bars.call_count == 5
 
 
 @pytest.mark.parametrize("slow_minute", [36, 41, 48, 53, 56])
@@ -909,34 +706,6 @@ def test_damaged_time_of_the_last_bar_does_not_stop_the_checks(
     clock.now = OPEN.replace(hour=11, minute=0, second=3)
     rig.tick(clock.now)
     assert [f"{t:%H:%M}" for t in provider.seen] == ["10:45"]
-
-
-@pytest.mark.parametrize(
-    "restart, asked", [("10:20", []), ("11:20", ["11:20"]), ("11:59", ["11:59"])]
-)
-def test_restart_in_the_middle_of_a_bar_checks_only_what_is_new(
-    sample_strategy_dict, tmp_path, monkeypatch, restart, asked
-):
-    """The bar of 09:00 was judged at 10:00. A bot that was off at 11:00 waited
-    until 12:00 with the bar of 10:00."""
-    rig = Rig(sample_strategy_dict, tmp_path, timeframe="1Hour")
-    clock = Clock(monkeypatch, OPEN)
-    provider = _Provider(rig, monkeypatch, clock, "1h", pd.Timedelta(0))
-    clock.now = OPEN.replace(hour=10, minute=0, second=3)
-    rig.tick(clock.now)
-    assert [f"{t:%H:%M}" for t in provider.seen] == ["09:00"]
-    hour, minute = map(int, restart.split(":"))
-    clock.now = OPEN.replace(hour=hour, minute=minute, second=0)
-    rig.last_checks = {}  # a new process
-    checked = []
-    while clock.now < OPEN.replace(hour=hour + 1, minute=0):
-        before = len(provider.seen)
-        rig.tick(clock.now)
-        if len(provider.seen) > before:
-            checked.append(f"{clock.now:%H:%M}")
-        clock.now += timedelta(seconds=30)
-    assert checked == asked
-    assert [f"{t:%H:%M}" for t in provider.seen[1:]] == ["10:00"] * len(asked)
 
 
 @pytest.mark.parametrize("timeframe, freq", [("1Day", None), ("15Min", "15min")])

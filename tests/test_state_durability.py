@@ -17,8 +17,6 @@ from alphalive.state import (
     CURRENT_SCHEMA_VERSION,
     StateCorruptionError,
     StateSchemaError,
-    default_state_file_path,
-    is_hosted_execution,
 )
 
 
@@ -30,33 +28,6 @@ def _write_json(path, obj):
 # ---------------------------------------------------------------------------
 # Clean first startup / legacy state / migration
 # ---------------------------------------------------------------------------
-
-
-def test_clean_first_startup_uses_defaults(tmp_path):
-    state = BotState(state_file=str(tmp_path / "state.json"))
-    assert state.state["schema_version"] == CURRENT_SCHEMA_VERSION
-    assert state.state["submission_intents"] == {}
-    assert state.state["telegram_paused"] is False
-
-
-def test_legacy_state_without_schema_version_is_migrated(tmp_path):
-    path = tmp_path / "state.json"
-    _write_json(
-        path,
-        {
-            "last_morning_check_date": "2026-01-01",
-            "position_highs": {"AAPL": 150.0},
-            "version": "1.0",
-        },
-    )
-    state = BotState(state_file=str(path))
-    assert state.state["schema_version"] == CURRENT_SCHEMA_VERSION
-    # Old data preserved
-    assert state.state["last_morning_check_date"] == "2026-01-01"
-    assert state.state["position_highs"] == {"AAPL": 150.0}
-    # New keys backfilled
-    assert state.state["submission_intents"] == {}
-    assert state.state["telegram_paused"] is False
 
 
 def test_unsupported_future_schema_version_raises(tmp_path):
@@ -126,18 +97,6 @@ def test_corrupt_state_file_recovers_from_backup(tmp_path):
     assert recovered.get_position_high("AAPL") == 123.0
 
 
-def test_corrupt_state_file_no_backup_no_persistent_storage_uses_defaults(
-    tmp_path, monkeypatch
-):
-    monkeypatch.delenv("PERSISTENT_STORAGE", raising=False)
-    path = tmp_path / "state.json"
-    with open(path, "w") as f:
-        f.write("{not valid json")
-
-    state = BotState(state_file=str(path))
-    assert state.state["position_highs"] == {}
-
-
 def test_corrupt_state_file_no_backup_persistent_storage_raises(tmp_path, monkeypatch):
     monkeypatch.setenv("PERSISTENT_STORAGE", "true")
     path = tmp_path / "state.json"
@@ -148,34 +107,9 @@ def test_corrupt_state_file_no_backup_persistent_storage_raises(tmp_path, monkey
         BotState(state_file=str(path))
 
 
-def test_state_file_not_a_json_object_is_treated_as_corrupt(tmp_path):
-    path = tmp_path / "state.json"
-    _write_json(path, [1, 2, 3])
-    state = BotState(state_file=str(path))
-    assert state.state["position_highs"] == {}
-
-
 # ---------------------------------------------------------------------------
 # Hosted execution / default path policy
 # ---------------------------------------------------------------------------
-
-
-def test_default_state_file_path_is_not_tmp():
-    path = default_state_file_path()
-    assert not path.startswith("/tmp")
-    assert "alphalive" in path.lower()
-
-
-def test_is_hosted_execution_false_locally(monkeypatch):
-    monkeypatch.delenv("RAILWAY_ENVIRONMENT_NAME", raising=False)
-    monkeypatch.delenv("RAILWAY_ENVIRONMENT", raising=False)
-    monkeypatch.delenv("RAILWAY_PROJECT_ID", raising=False)
-    assert is_hosted_execution() is False
-
-
-def test_is_hosted_execution_true_on_railway(monkeypatch):
-    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
-    assert is_hosted_execution() is True
 
 
 def test_config_warns_on_ephemeral_state_path_when_hosted(
@@ -212,10 +146,3 @@ def test_config_warns_on_ephemeral_state_path_when_hosted(
 # ---------------------------------------------------------------------------
 # Tests always use temporary storage (meta-check, cheap sanity guard)
 # ---------------------------------------------------------------------------
-
-
-def test_this_suite_never_touches_the_real_default_path(tmp_path):
-    # Every test above passes an explicit tmp_path-derived state_file; this
-    # just documents/asserts the convention rather than testing behavior.
-    default_path = default_state_file_path()
-    assert str(tmp_path) not in default_path

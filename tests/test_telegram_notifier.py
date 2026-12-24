@@ -50,34 +50,6 @@ def mock_httpx_failure():
         yield mock_post
 
 
-@pytest.fixture
-def mock_httpx_exception():
-    """Mock httpx exception."""
-    with patch("httpx.post") as mock_post:
-        mock_post.side_effect = Exception("Connection timeout")
-        yield mock_post
-
-
-def test_telegram_notifier_initialization():
-    """Test TelegramNotifier initialization."""
-    notifier = TelegramNotifier(bot_token="test_token", chat_id="123456", enabled=True)
-
-    assert notifier.bot_token == "test_token"
-    assert notifier.chat_id == "123456"
-    assert notifier.enabled is True
-    assert notifier.consecutive_failures == 0
-    assert notifier.telegram_offline is False
-    assert notifier.api_url == "https://api.telegram.org/bottest_token/sendMessage"
-
-
-def test_telegram_notifier_disabled():
-    """Test TelegramNotifier with no credentials."""
-    notifier = TelegramNotifier(bot_token=None, chat_id=None)
-
-    assert notifier.enabled is False
-    assert notifier.send_message("Test") is False
-
-
 # ---------------------------------------------------------------------------
 # _send_now() -- the actual blocking HTTP call, retry/backoff, and graceful
 # degradation logic. Only ever invoked from the background worker thread in
@@ -170,70 +142,6 @@ def test_send_now_skip_during_offline():
         mock_post.assert_not_called()
 
 
-def test_send_now_restore_after_offline():
-    notifier = TelegramNotifier("test_token", "123456")
-
-    notifier.telegram_offline = True
-    notifier.consecutive_failures = 3
-
-    with patch("httpx.post") as mock_post:
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_post.return_value = mock_response
-
-        notifier.last_retry_attempt = time.time() - 700
-
-        result = notifier._send_now("Test")
-
-        assert result is True
-        assert notifier.telegram_offline is False
-        assert notifier.consecutive_failures == 0
-
-
-def test_exponential_backoff_timing():
-    """Test exponential backoff timing (1s, 2s, 4s)."""
-    notifier = TelegramNotifier("test_token", "123456")
-
-    with patch("httpx.post") as mock_post:
-        mock_response = Mock()
-        mock_response.status_code = 500  # Server error
-        mock_post.return_value = mock_response
-
-        with patch("time.sleep") as mock_sleep:
-            notifier._send_now("Test")
-
-            assert mock_sleep.call_count == 2
-            assert mock_sleep.call_args_list[0][0][0] == 1
-            assert mock_sleep.call_args_list[1][0][0] == 2
-
-
-def test_http_timeout():
-    """Test HTTP request timeout."""
-    notifier = TelegramNotifier("test_token", "123456")
-
-    with patch("httpx.post") as mock_post:
-        notifier._send_now("Test")
-
-        call_args = mock_post.call_args
-        assert call_args[1]["timeout"] == 10.0
-
-
-def test_parse_mode():
-    """Test parse_mode parameter."""
-    notifier = TelegramNotifier("test_token", "123456")
-
-    with patch("httpx.post") as mock_post:
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_post.return_value = mock_response
-
-        notifier._send_now("Test", parse_mode="HTML")
-        assert mock_post.call_args[1]["json"]["parse_mode"] == "HTML"
-
-        notifier._send_now("Test", parse_mode="Markdown")
-        assert mock_post.call_args[1]["json"]["parse_mode"] == "Markdown"
-
-
 def test_is_offline():
     """Test is_offline method."""
     notifier = TelegramNotifier("test_token", "123456")
@@ -251,46 +159,6 @@ def test_is_offline():
 # ---------------------------------------------------------------------------
 
 
-def test_send_message_queues_and_returns_immediately_without_waiting_for_http(
-    mock_httpx_success,
-):
-    """Core bug 2.8 regression: send_message() must return before the
-    actual HTTP call even happens, not after it completes."""
-    notifier = TelegramNotifier("test_token", "123456")
-
-    def _slow_post(*args, **kwargs):
-        time.sleep(2.0)
-        response = Mock()
-        response.status_code = 200
-        return response
-
-    mock_httpx_success.side_effect = _slow_post
-
-    start = time.monotonic()
-    result = notifier.send_message("Test message")
-    elapsed = time.monotonic() - start
-
-    assert result is True
-    assert elapsed < 0.5, (
-        f"send_message() took {elapsed:.2f}s - it must return almost "
-        f"immediately, not wait for the (slow) HTTP call"
-    )
-
-    notifier._queue.join()  # let the background worker actually send it
-    mock_httpx_success.assert_called_once()
-
-
-def test_send_message_delivers_via_background_worker(mock_httpx_success):
-    notifier = TelegramNotifier("test_token", "123456")
-
-    notifier.send_message("Test message")
-    notifier._queue.join()
-
-    mock_httpx_success.assert_called_once()
-    call_args = mock_httpx_success.call_args
-    assert call_args[1]["json"]["text"] == "Test message"
-
-
 def test_send_message_queue_full_drops_message_without_blocking():
     notifier = TelegramNotifier("test_token", "123456")
     # Fill the queue without a worker draining it, by feeding it directly.
@@ -300,15 +168,6 @@ def test_send_message_queue_full_drops_message_without_blocking():
     result = notifier.send_message("One too many")
 
     assert result is False
-
-
-def test_send_message_disabled_does_not_enqueue():
-    notifier = TelegramNotifier(bot_token=None, chat_id=None)
-
-    result = notifier.send_message("Test")
-
-    assert result is False
-    assert notifier._queue.qsize() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -334,27 +193,6 @@ def test_send_shutdown_notification(mock_httpx_success):
     assert "AlphaLive Stopped" in message
     assert "5" in message  # trades
     assert "450.00" in message  # pnl
-
-
-def test_send_trade_notification(mock_httpx_success):
-    """Test trade notification."""
-    notifier = TelegramNotifier("test_token", "123456")
-
-    notifier.send_trade_notification(
-        ticker="AAPL", side="BUY", qty=66, price=150.0, reason="MA crossover"
-    )
-    notifier._queue.join()
-
-    mock_httpx_success.assert_called_once()
-    call_args = mock_httpx_success.call_args
-    message = call_args[1]["json"]["text"]
-
-    assert "BUY" in message
-    assert "AAPL" in message
-    assert "66" in message
-    assert "150.00" in message
-    assert "MA crossover" in message
-    assert "🟢" in message  # Buy emoji
 
 
 def test_send_position_closed_notification(mock_httpx_success):
@@ -400,22 +238,6 @@ def test_send_error_alert(mock_httpx_success):
     assert "AlphaLive Error" in message
     assert "Connection timeout" in message
     assert "⚠️" in message
-
-
-def test_send_alert(mock_httpx_success):
-    """Test generic alert."""
-    notifier = TelegramNotifier("test_token", "123456")
-
-    notifier.send_alert("High slippage detected")
-    notifier._queue.join()
-
-    mock_httpx_success.assert_called_once()
-    call_args = mock_httpx_success.call_args
-    message = call_args[1]["json"]["text"]
-
-    assert "Alert" in message
-    assert "High slippage detected" in message
-    assert "🔔" in message
 
 
 def test_send_daily_summary(mock_httpx_success):

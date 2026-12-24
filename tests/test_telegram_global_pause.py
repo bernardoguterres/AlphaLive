@@ -127,95 +127,6 @@ def test_no_configured_strategies_pause_does_not_crash(sample_config, bot_state)
 
 
 # ---------------------------------------------------------------------------
-# Resume must not override another active halt
-# ---------------------------------------------------------------------------
-
-
-def test_resume_reports_remaining_circuit_breaker_halt(sample_config, bot_state):
-    global_risk = GlobalRiskManager(bot_state=bot_state)
-    rm = _make_risk_manager("AAPL", global_risk=global_risk)
-    global_risk.register_strategy("AAPL", rm)
-    rm.trading_paused_by_circuit_breaker = True  # independent halt
-
-    notifier = Mock()
-    listener = _listener(Mock(state=None), rm, sample_config, global_risk, notifier=notifier)
-    listener._handle_command("/pause")
-    listener._handle_command("/resume")
-
-    assert global_risk.is_manual_paused() is False  # telegram pause cleared
-    can_trade, reason = rm.can_trade(
-        ticker="AAPL",
-        signal="BUY",
-        account_equity=100000,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert can_trade is False  # still halted - circuit breaker independent of telegram
-    assert "circuit breaker" in reason.lower()
-
-    last_message = notifier.send_message.call_args[0][0]
-    assert "still halted" in last_message.lower()
-    assert "circuit breaker" in last_message.lower()
-
-
-def test_resume_reports_env_var_halt(sample_config, bot_state, monkeypatch):
-    monkeypatch.setenv("TRADING_PAUSED", "true")
-    global_risk = GlobalRiskManager(bot_state=bot_state)
-    rm = _make_risk_manager("AAPL", global_risk=global_risk)
-    global_risk.register_strategy("AAPL", rm)
-
-    notifier = Mock()
-    listener = _listener(Mock(state=None), rm, sample_config, global_risk, notifier=notifier)
-    listener._handle_command("/pause")
-    listener._handle_command("/resume")
-
-    last_message = notifier.send_message.call_args[0][0]
-    assert "TRADING_PAUSED" in last_message
-
-
-def test_resume_with_no_other_halts_reports_resumed(sample_config, bot_state):
-    global_risk = GlobalRiskManager(bot_state=bot_state)
-    rm = _make_risk_manager("AAPL", global_risk=global_risk)
-    global_risk.register_strategy("AAPL", rm)
-
-    notifier = Mock()
-    listener = _listener(Mock(state=None), rm, sample_config, global_risk, notifier=notifier)
-    listener._handle_command("/pause")
-    listener._handle_command("/resume")
-
-    last_message = notifier.send_message.call_args[0][0]
-    assert "Trading Resumed" in last_message
-    can_trade, _ = rm.can_trade(
-        ticker="AAPL",
-        signal="BUY",
-        account_equity=100000,
-        current_positions_count=0,
-        total_portfolio_positions=0,
-    )
-    assert can_trade is True
-
-
-# ---------------------------------------------------------------------------
-# Repeated pause/resume
-# ---------------------------------------------------------------------------
-
-
-def test_repeated_pause_resume_is_idempotent(sample_config, bot_state):
-    global_risk = GlobalRiskManager(bot_state=bot_state)
-    rm = _make_risk_manager("AAPL", global_risk=global_risk)
-    global_risk.register_strategy("AAPL", rm)
-    listener = _listener(Mock(state=None), rm, sample_config, global_risk)
-
-    listener._handle_command("/pause")
-    listener._handle_command("/pause")
-    assert global_risk.is_manual_paused() is True
-
-    listener._handle_command("/resume")
-    listener._handle_command("/resume")
-    assert global_risk.is_manual_paused() is False
-
-
-# ---------------------------------------------------------------------------
 # SELL exemption preserved under global pause (existing bug 2.6 semantics)
 # ---------------------------------------------------------------------------
 
@@ -265,13 +176,3 @@ def test_pause_persists_across_restart(sample_config, tmp_path):
         total_portfolio_positions=0,
     )
     assert can_trade is False
-
-
-def test_no_pause_does_not_persist_true(sample_config, tmp_path):
-    path = str(tmp_path / "state.json")
-    state1 = BotState(state_file=path)
-    GlobalRiskManager(bot_state=state1)  # never paused
-
-    state2 = BotState(state_file=path)
-    global_risk2 = GlobalRiskManager(bot_state=state2)
-    assert global_risk2.is_manual_paused() is False

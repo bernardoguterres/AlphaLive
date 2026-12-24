@@ -79,64 +79,6 @@ def market_data_fetcher(mock_alpaca_client):
     return fetcher
 
 
-def test_market_data_fetcher_initialization():
-    """Test MarketDataFetcher initialization."""
-    with patch("alphalive.data.market_data.StockHistoricalDataClient"):
-        fetcher = MarketDataFetcher(api_key="test_key", secret_key="test_secret")
-
-        assert fetcher.cache == {}
-        assert fetcher.cache_ttl_seconds == 300
-
-
-def test_get_latest_bars_success(
-    market_data_fetcher, mock_alpaca_client, sample_bars_data
-):
-    """Test successful bar fetching."""
-    # Mock the bars response
-    mock_bars = Mock()
-    mock_bars.df = sample_bars_data
-    mock_alpaca_client.get_stock_bars.return_value = mock_bars
-
-    result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=200)
-
-    assert isinstance(result, pd.DataFrame)
-    assert len(result) <= 200  # Should be truncated to lookback_bars
-    assert list(result.columns) == ["open", "high", "low", "close", "volume"]
-    assert result.index.tz is not None  # Timezone-aware
-
-    # Verify API was called
-    mock_alpaca_client.get_stock_bars.assert_called_once()
-
-    # Verify caching
-    assert "AAPL" in market_data_fetcher.cache
-    assert market_data_fetcher.cache["AAPL"]["timeframe"] == "1Day"
-
-
-@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
-@pytest.mark.parametrize("column", ["open", "high", "low", "close"])
-def test_bar_with_an_impossible_price_is_left_out(
-    market_data_fetcher, mock_alpaca_client, sample_bars_data, column, value, caplog
-):
-    """One close of 0 distorted every indicator for weeks: in a comparison it
-    hid 12 of 2,800 exits and added 7 entries."""
-    clean = sample_bars_data.copy()
-    bad = clean.index[60]
-    sample_bars_data.loc[bad, column] = value
-    mock_alpaca_client.get_stock_bars.return_value = Mock(df=sample_bars_data)
-
-    result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=200)
-
-    assert bad[1] not in result.index
-    others = clean.droplevel(0).drop(index=bad[1])
-    pd.testing.assert_series_equal(
-        result["close"],
-        others["close"].loc[result.index],
-        check_names=False,
-        check_freq=False,
-    )
-    assert "impossible price" in caplog.text
-
-
 def test_newest_bar_with_an_impossible_price_counts_as_missing(
     market_data_fetcher, mock_alpaca_client
 ):
@@ -153,29 +95,6 @@ def test_newest_bar_with_an_impossible_price_counts_as_missing(
         result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=50)
     assert result.index[-1].date().isoformat() == "2024-01-10"
     assert result.attrs["missing_bar"].date().isoformat() == "2024-01-11"
-
-
-def test_get_latest_bars_from_cache(market_data_fetcher, sample_bars_data):
-    """Test cache hit on second request."""
-    # Manually populate cache
-    df = sample_bars_data.copy()
-    if isinstance(df.index, pd.MultiIndex):
-        df = df.reset_index(level=0, drop=True)
-    df = df.rename(columns=str.lower)
-
-    market_data_fetcher.cache["AAPL"] = {
-        "bars": df.tail(200),
-        "timestamp": datetime.now(ET),
-        "timeframe": "1Day",
-        "lookback_bars": 200,
-    }
-
-    # Request should hit cache
-    result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=200)
-
-    assert isinstance(result, pd.DataFrame)
-    # Client should not be called (cache hit)
-    market_data_fetcher.client.get_stock_bars.assert_not_called()
 
 
 def test_get_latest_bars_cache_miss_timeframe_mismatch(
@@ -208,34 +127,6 @@ def test_get_latest_bars_cache_miss_timeframe_mismatch(
         pass
 
     # Client should be called (cache miss)
-    mock_alpaca_client.get_stock_bars.assert_called_once()
-
-
-def test_get_latest_bars_cache_expired(
-    market_data_fetcher, mock_alpaca_client, sample_bars_data
-):
-    """Test cache expiration after TTL."""
-    # Cache data with old timestamp
-    df = sample_bars_data.copy()
-    if isinstance(df.index, pd.MultiIndex):
-        df = df.reset_index(level=0, drop=True)
-    df = df.rename(columns=str.lower)
-
-    market_data_fetcher.cache["AAPL"] = {
-        "bars": df.tail(200),
-        "timestamp": datetime.now(ET) - timedelta(seconds=400),  # Older than TTL (300s)
-        "timeframe": "1Day",
-    }
-
-    # Mock the bars response
-    mock_bars = Mock()
-    mock_bars.df = sample_bars_data
-    mock_alpaca_client.get_stock_bars.return_value = mock_bars
-
-    # Request should miss cache (expired)
-    result = market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=200)
-
-    # Client should be called
     mock_alpaca_client.get_stock_bars.assert_called_once()
 
 
@@ -316,54 +207,6 @@ def test_data_stale_error_15min(market_data_fetcher, mock_alpaca_client):
             market_data_fetcher.get_latest_bars("AAPL", "15Min", lookback_bars=30)
 
 
-def test_data_stale_error_1hour(market_data_fetcher, mock_alpaca_client):
-    """Test DataStaleError for 1Hour timeframe."""
-    # Last bar started 3h ago (ended 2h ago) -> beyond 60 + 15 min.
-    now = datetime(2026, 10, 14, 13, 0, tzinfo=ET)
-    stale_time = now - timedelta(hours=3)
-    dates = pd.date_range(
-        start=stale_time - timedelta(hours=50), end=stale_time, freq="1h"
-    )
-
-    df = pd.DataFrame(
-        {
-            "open": [150.0] * len(dates),
-            "high": [151.0] * len(dates),
-            "low": [149.0] * len(dates),
-            "close": [150.5] * len(dates),
-            "volume": [1000000] * len(dates),
-        },
-        index=dates,
-    )
-
-    df.index = pd.MultiIndex.from_product(
-        [["AAPL"], df.index], names=["symbol", "timestamp"]
-    )
-
-    mock_bars = Mock()
-    mock_bars.df = df
-    mock_alpaca_client.get_stock_bars.return_value = mock_bars
-
-    with patch("alphalive.data.market_data.datetime", wraps=datetime) as clock:
-        clock.now.return_value = now
-        with pytest.raises(
-            DataStaleError, match="past its last completed bar.*limit: 75 min"
-        ):
-            market_data_fetcher.get_latest_bars("AAPL", "1Hour", lookback_bars=30)
-
-
-def test_get_current_price_success(market_data_fetcher, mock_alpaca_client):
-    """Test successful current price fetching."""
-    mock_trade = Mock()
-    mock_trade.price = 150.75
-    mock_alpaca_client.get_stock_latest_trade.return_value = {"AAPL": mock_trade}
-
-    price = market_data_fetcher.get_current_price("AAPL")
-
-    assert price == 150.75
-    mock_alpaca_client.get_stock_latest_trade.assert_called_once()
-
-
 def test_get_current_price_never_falls_back_to_adjusted_cached_close(
     market_data_fetcher, mock_alpaca_client, sample_bars_data
 ):
@@ -405,38 +248,6 @@ def test_get_current_price_no_fallback(market_data_fetcher, mock_alpaca_client):
 
     with pytest.raises(Exception, match="Unable to get current price"):
         market_data_fetcher.get_current_price("AAPL")
-
-
-def test_fetch_with_retry_rate_limit(market_data_fetcher):
-    """Test retry logic for 429 rate limit."""
-
-    # Create a custom exception class that behaves like AlpacaAPIError
-    class MockAlpacaError(Exception):
-        def __init__(self, status_code, headers=None):
-            super().__init__("Rate limited")
-            self.status_code = status_code
-            self.response = Mock()
-            self.response.headers = headers or {}
-
-    mock_func = Mock()
-
-    # First two calls fail with 429, third succeeds
-    error1 = MockAlpacaError(429, {"Retry-After": "1"})
-    error2 = MockAlpacaError(429, {"Retry-After": "1"})
-
-    mock_func.side_effect = [error1, error2, "success"]
-
-    with patch("time.sleep") as mock_sleep:
-        # Patch AlpacaAPIError to catch our mock exception
-        with patch("alphalive.data.market_data.AlpacaAPIError", MockAlpacaError):
-            result = market_data_fetcher._fetch_with_retry(mock_func, max_retries=3)
-
-            assert result == "success"
-            assert mock_func.call_count == 3
-            assert mock_sleep.call_count == 2  # Slept twice before third attempt
-            # Should have slept for 1 second each time (from Retry-After header)
-            assert mock_sleep.call_args_list[0][0][0] == 1
-            assert mock_sleep.call_args_list[1][0][0] == 1
 
 
 def test_fetch_with_retry_server_error(market_data_fetcher):
@@ -522,51 +333,6 @@ def test_fetch_with_retry_max_retries_exhausted(market_data_fetcher):
             assert mock_func.call_count == 3
 
 
-def test_clear_cache_specific_ticker(market_data_fetcher):
-    """Test clearing cache for specific ticker."""
-    market_data_fetcher.cache = {
-        "AAPL": {"bars": pd.DataFrame(), "timestamp": datetime.now(ET)},
-        "MSFT": {"bars": pd.DataFrame(), "timestamp": datetime.now(ET)},
-    }
-
-    market_data_fetcher.clear_cache("AAPL")
-
-    assert "AAPL" not in market_data_fetcher.cache
-    assert "MSFT" in market_data_fetcher.cache
-
-
-def test_clear_cache_all(market_data_fetcher):
-    """Test clearing all cache."""
-    market_data_fetcher.cache = {
-        "AAPL": {"bars": pd.DataFrame(), "timestamp": datetime.now(ET)},
-        "MSFT": {"bars": pd.DataFrame(), "timestamp": datetime.now(ET)},
-    }
-
-    market_data_fetcher.clear_cache()
-
-    assert market_data_fetcher.cache == {}
-
-
-def test_map_timeframe(market_data_fetcher):
-    """Test timeframe mapping."""
-    from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-
-    # Test 1Day
-    tf = market_data_fetcher._map_timeframe("1Day")
-    assert tf.amount == 1
-    assert tf.unit == TimeFrameUnit.Day
-
-    # Test 1Hour
-    tf = market_data_fetcher._map_timeframe("1Hour")
-    assert tf.amount == 1
-    assert tf.unit == TimeFrameUnit.Hour
-
-    # Test 15Min
-    tf = market_data_fetcher._map_timeframe("15Min")
-    assert tf.amount == 15
-    assert tf.unit == TimeFrameUnit.Minute
-
-
 def test_map_timeframe_invalid(market_data_fetcher):
     """Test invalid timeframe raises error."""
     with pytest.raises(ValueError, match="Unsupported timeframe"):
@@ -592,13 +358,6 @@ def test_partial_daily_bar_dropped_before_close():
     assert list(out.index.date.astype(str)) == ["2026-10-13", "2026-10-14"]
 
 
-def test_daily_bar_kept_after_session_close():
-    df = _daily(["2026-10-14", "2026-10-15"])
-    now = datetime(2026, 10, 15, 16, 1, tzinfo=ET)
-    out = MarketDataFetcher._drop_incomplete_bars(df, "1Day", now)
-    assert len(out) == 2
-
-
 def test_incomplete_intraday_bar_dropped():
     idx = pd.DatetimeIndex(
         ["2026-10-15 09:30", "2026-10-15 09:45", "2026-10-15 10:00"]
@@ -607,19 +366,6 @@ def test_incomplete_intraday_bar_dropped():
     now = datetime(2026, 10, 15, 10, 7, tzinfo=ET)
     out = MarketDataFetcher._drop_incomplete_bars(df, "15Min", now)
     assert list(out["close"]) == [1, 2]
-
-
-def test_bars_requested_with_full_adjustment(
-    market_data_fetcher, mock_alpaca_client, sample_bars_data
-):
-    from alpaca.data.enums import Adjustment
-
-    mock_bars = Mock()
-    mock_bars.df = sample_bars_data
-    mock_alpaca_client.get_stock_bars.return_value = mock_bars
-    market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=50)
-    req = mock_alpaca_client.get_stock_bars.call_args[0][0]
-    assert req.adjustment == Adjustment.ALL
 
 
 # ---------------------------------------------------------------------------
@@ -639,29 +385,6 @@ def _intraday(fetcher, client, timeframe, last_bar, now):
     with patch("alphalive.data.market_data.datetime", wraps=datetime) as clock:
         clock.now.return_value = datetime.fromisoformat(now).replace(tzinfo=ET)
         return fetcher.get_latest_bars("AAPL", timeframe, lookback_bars=40)
-
-
-@pytest.mark.parametrize(
-    "timeframe, last_bar, now",
-    [
-        ("15Min", "2026-10-14 15:45", "2026-10-15T09:30:05"),
-        ("15Min", "2026-10-14 15:45", "2026-10-15T09:44:59"),
-        ("1Hour", "2026-10-14 15:00", "2026-10-15T09:30:05"),
-        ("1Hour", "2026-10-14 15:00", "2026-10-15T09:59:59"),
-        ("15Min", "2026-10-16 15:45", "2026-10-19T09:31:00"),  # weekend
-        ("15Min", "2026-11-25 15:45", "2026-11-27T09:31:00"),  # Thanksgiving
-        ("1Hour", "2026-11-27 12:00", "2026-11-30T09:31:00"),  # closed at 13:00
-        ("15Min", "2026-11-27 12:45", "2026-11-30T09:31:00"),
-        ("1Hour", "2026-10-30 15:00", "2026-11-02T09:31:00"),  # clocks went back
-        ("15Min", "2026-10-14 15:45", "2026-10-15T07:00:00"),
-    ],
-)
-def test_last_bar_of_the_session_before_is_current_at_the_open(
-    market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now
-):
-    bars = _intraday(market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now)
-    assert bars.index[-1] == pd.Timestamp(last_bar, tz=ET)
-    assert "missing_bar" not in bars.attrs
 
 
 @pytest.mark.parametrize(

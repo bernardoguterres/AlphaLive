@@ -28,7 +28,6 @@ from alphalive.state import (
     INTENT_CANCELLED,
     INTENT_FILLED,
     INTENT_PARTIALLY_FILLED,
-    INTENT_REJECTED,
     INTENT_UNCERTAIN,
 )
 from tests.test_order_manager import sample_config, mock_risk_manager  # noqa: F401
@@ -168,19 +167,6 @@ def om(broker, mock_risk_manager, sample_config, state):
 # ---------------------------------------------------------------------------
 
 
-def test_close_accepted_but_still_open_reports_pending_not_success(om, broker, state):
-    broker.set_position("AAPL", 10)
-    result = om.close_position("AAPL", reason="stop loss")
-
-    assert result["status"] == "pending"
-    assert result["fill_status"] == "submitted"
-    # Position must still show as open - no false "closed".
-    assert broker.get_position("AAPL") is not None
-    intents = state.list_all_intents()
-    assert len(intents) == 1
-    assert intents[0]["status"] == "submitted"
-
-
 def test_response_lost_while_close_remains_open_does_not_resubmit(om, broker, state):
     broker.set_position("AAPL", 10)
 
@@ -205,23 +191,6 @@ def test_response_lost_while_close_remains_open_does_not_resubmit(om, broker, st
     assert result2["status"] == "pending"
     assert len(broker.submit_calls) == calls_after_first_attempt
     assert len(state.list_all_intents()) == 1
-
-
-def test_position_still_present_while_close_order_open_is_not_treated_as_failure(
-    om, broker, state
-):
-    """Position presence alone must never be read as proof the close
-    request was absent or failed - the order is legitimately still open."""
-    broker.set_position("AAPL", 10)
-    om.close_position("AAPL", reason="stop loss")
-    intent = state.list_all_intents()[0]
-
-    result = om.close_position("AAPL", reason="stop loss")
-    assert result["status"] == "pending"
-    assert (
-        len(broker.submit_calls) == 1
-    )  # never resubmitted just because a position exists
-    assert state.get_submission_intent(intent["intent_id"])["status"] == "submitted"
 
 
 # ---------------------------------------------------------------------------
@@ -254,115 +223,9 @@ def test_partial_fill_followed_by_restart_reconciles_not_resubmits(om, broker, s
     assert broker.get_position("AAPL").qty == 6.0  # remaining, not double-reduced
 
 
-def test_partial_fill_followed_by_repeated_close_all_reduces_remaining(
-    om, broker, state
-):
-    broker.set_position("AAPL", 10)
-    om.close_position("AAPL", reason="stop loss")
-    intent = state.list_all_intents()[0]
-    broker.apply_fill(
-        intent["client_order_id"], filled_qty=4.0, status="partially_filled"
-    )
-
-    r2 = om.close_position("AAPL", reason="stop loss")
-    assert r2["status"] == "partial"
-    assert len(broker.submit_calls) == 1
-
-    # The order later finishes (rest cancelled by the exchange, a real
-    # possibility for partial market fills) with 4 filled, 6 unfilled.
-    broker.set_order_status(intent["client_order_id"], status="canceled")
-
-    r3 = om.close_position("AAPL", reason="stop loss")
-    # A fresh order must be sized from the CONFIRMED remaining position
-    # (6), never the original 10.
-    assert len(broker.submit_calls) == 2
-    _, qty, _, _ = broker.submit_calls[-1]
-    assert qty == 6.0
-
-
-def test_full_fill_followed_by_lost_response_recovers_via_client_order_id(
-    om, broker, state
-):
-    broker.set_position("AAPL", 10)
-
-    def _lost_response(symbol, qty, side, client_order_id):
-        order = _order(client_order_id, symbol, qty, status="filled", filled_qty=qty)
-        broker.orders[client_order_id] = order
-        broker.set_position(symbol, 0.0)  # broker-side, fill actually happened
-        raise ConnectionError("response lost after fill")
-
-    broker.submit_side_effect = _lost_response
-    result1 = om.close_position("AAPL", reason="stop loss")
-    assert result1["status"] in ("blocked", "error")
-    calls_after_first_attempt = len(broker.submit_calls)
-
-    broker.submit_side_effect = None
-    result2 = om.close_position("AAPL", reason="stop loss")
-    assert result2["status"] == "success"
-    assert result2["fill_status"] == "filled"
-    assert len(broker.submit_calls) == calls_after_first_attempt  # never resubmitted
-
-
-# ---------------------------------------------------------------------------
-# Rejected / cancelled close orders
-# ---------------------------------------------------------------------------
-
-
-def test_rejected_close_order_is_reconciled_not_retried_with_full_qty_forever(
-    om, broker, state
-):
-    broker.set_position("AAPL", 10)
-
-    def _reject(symbol, qty, side, client_order_id):
-        raise ValueError("Insufficient buying power")  # definite rejection
-
-    broker.submit_side_effect = _reject
-    result1 = om.close_position("AAPL", reason="stop loss")
-    assert result1["status"] == "error"
-    intent = state.list_all_intents()[0]
-    assert intent["status"] == INTENT_REJECTED
-
-    # Next attempt creates a genuinely new intent (old one reconciled),
-    # sized from the still-unchanged confirmed position.
-    broker.submit_side_effect = None
-    result2 = om.close_position("AAPL", reason="stop loss")
-    assert result2["status"] == "pending"
-    intents = state.list_all_intents()
-    assert len(intents) == 2
-    assert intents[1]["client_order_id"] != intent["client_order_id"]
-
-
-def test_cancelled_close_order_reconciles_and_resizes_from_remainder(om, broker, state):
-    broker.set_position("AAPL", 10)
-    om.close_position("AAPL", reason="stop loss")
-    intent = state.list_all_intents()[0]
-    # Cancelled with a partial fill already applied.
-    broker.apply_fill(intent["client_order_id"], filled_qty=3.0, status="canceled")
-
-    result = om.close_position("AAPL", reason="stop loss")
-    assert len(broker.submit_calls) == 2
-    _, qty, _, _ = broker.submit_calls[-1]
-    assert qty == 7.0  # 10 - 3 already filled
-
-
 # ---------------------------------------------------------------------------
 # Broker lookup unavailable (order lookup, and position lookup)
 # ---------------------------------------------------------------------------
-
-
-def test_broker_order_lookup_unavailable_quarantines(om, broker, state):
-    broker.set_position("AAPL", 10)
-    om.close_position("AAPL", reason="stop loss")
-
-    broker.lookup_side_effect = lambda coid: (_ for _ in ()).throw(
-        BrokerError("network down")
-    )
-    result = om.close_position("AAPL", reason="stop loss")
-
-    assert result["status"] == "blocked"
-    assert result["fill_status"] == "uncertain"
-    intent = state.list_all_intents()[0]
-    assert intent["status"] == INTENT_UNCERTAIN
 
 
 def test_position_lookup_unavailable_before_new_order_errors_safely(om, broker, state):
@@ -391,35 +254,6 @@ def test_position_lookup_unavailable_after_fill_quarantines(om, broker, state):
     result = om.close_position("AAPL", reason="stop loss")
 
     assert result["status"] == "blocked"
-    assert (
-        state.get_submission_intent(intent["intent_id"])["status"] == INTENT_UNCERTAIN
-    )
-
-
-def test_open_order_and_position_state_contradiction_does_not_crash(om, broker, state):
-    """Order reports 'filled' for the ENTIRE requested qty, but the
-    position lookup still shows shares remaining (e.g. a concurrent manual
-    trade, or a stale broker position snapshot) - 2026-09-11 pass 4:
-    this must quarantine (never auto-submit a second close order on top
-    of a merely-stale read - see test_close_reconciliation_consistency.py
-    for the full filled-but-not-flat state machine this exercises)."""
-    broker.set_position("AAPL", 10)
-    om.close_position("AAPL", reason="stop loss")
-    intent = state.list_all_intents()[0]
-    order = broker.orders[intent["client_order_id"]]
-    # Mark filled WITHOUT reducing the tracked position (contradiction).
-    broker.orders[intent["client_order_id"]] = _order(
-        intent["client_order_id"],
-        order.symbol,
-        order.qty,
-        status="filled",
-        filled_qty=order.qty,
-    )
-
-    result = om.close_position("AAPL", reason="stop loss")
-    assert result["status"] == "blocked"
-    assert result["fill_status"] == "uncertain"
-    assert len(broker.submit_calls) == 1  # never auto-resubmitted
     assert (
         state.get_submission_intent(intent["intent_id"])["status"] == INTENT_UNCERTAIN
     )

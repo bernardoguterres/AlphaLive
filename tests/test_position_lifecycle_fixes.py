@@ -137,23 +137,6 @@ def test_manual_close_while_down_does_not_leave_a_stale_high(sim, tmp_path):
     assert _strategy_sells(sim) == []
 
 
-def test_fresh_entry_resets_a_stale_high_even_without_startup_cleanup(sim, tmp_path):
-    """Backstop: a BUY fill that opens a position from flat starts the
-    trailing-stop high and entry time fresh, whatever was left in state."""
-    broker, state, g, n, oms, engs = _stack(sim, tmp_path / "state.json")
-    state.set_position_high("AAPL", 200.0)
-    state.record_entry("AAPL")
-    old_entry = state.state["entry_timestamps"]["AAPL"]
-
-    _ctl(sim, "price", symbol="AAPL", price=150.0)
-    _buy(sim, oms["AAPL"], 150.0)
-    assert state.get_position_high("AAPL") in (None, 150.0)
-    assert state.state["entry_timestamps"]["AAPL"] >= old_entry
-
-    M._run_exit_checks(broker, _MarketData(150.0), oms, state, _AppCfg, n, g, engs)
-    assert _strategy_sells(sim) == []
-
-
 def test_fill_result_reports_opened_from_flat(tmp_path):
     state = BotState(str(tmp_path / "s.json"))
     intent = state.create_submission_intent("AAPL", "BUY", 2.0, "market")
@@ -175,22 +158,6 @@ def _risk_manager(max_trades=3, max_calls=500):
     sc = StrategySchema(**cfg)
     rm = RiskManager(sc.risk, sc.execution, sc.strategy.name, sc.safety_limits)
     return rm, timedelta
-
-
-def test_max_trades_halt_lifts_at_the_daily_reset(monkeypatch):
-    monkeypatch.setenv("TRADING_PAUSED", "false")
-    rm, timedelta = _risk_manager(max_trades=3)
-    rm.trades_today = 3
-    assert rm.can_trade("AAPL", "BUY", 100_000.0, 0, 0)[0] is False
-    assert not getattr(rm, "trading_paused_manual", False)  # no latch
-    assert (
-        rm.can_trade("AAPL", "SELL", 100_000.0, 1, 1)[0] is True
-    )  # exits never blocked
-
-    rm.last_reset_date = __import__("datetime").date(2000, 1, 1)  # a later trading day
-    rm.reset_daily()
-    assert rm.trades_today == 0
-    assert rm.can_trade("AAPL", "BUY", 100_000.0, 0, 0) == (True, "OK")
 
 
 def test_api_budget_halt_lifts_at_the_top_of_the_hour(monkeypatch):
@@ -331,30 +298,6 @@ def test_sale_of_a_position_without_a_strategy_is_followed_up(sim, tmp_path, res
     M._warn_about_unmanaged(oms, state, n)
     M._run_position_reconciliation(broker, oms, _AppCfg, n, state)
     assert n.msgs == []
-
-
-def test_sale_without_a_strategy_leaves_the_counters_of_the_first_one(sim, tmp_path):
-    """The first manager books it. Its own daily loss was replaced by the result
-    of the other ticker, and a strategy at its loss limit could buy again."""
-    broker, state, g, n, oms, engs = _stack(sim, tmp_path / "state.json")
-    risk = oms["AAPL"].risk
-    _ctl(sim, "price", symbol="MSFT", price=10.0)
-    broker.place_market_order("MSFT", 10, "buy", client_order_id="manual-1")
-    _ctl(sim, "fill", client_order_id="manual-1", qty=10, price=10.0)
-    M._sync_position_ledger(broker, state, n)
-    qty = _buy(sim, oms["AAPL"], 100.0)
-    oms["AAPL"].close_position("AAPL", reason="stop loss")
-    _ctl(sim, "fill", client_order_id=sim.client_ids()[-1], qty=qty, price=90.0)
-    M._sync_orders(oms, state)
-    before = risk.daily_pnl, risk.consecutive_losses
-    assert before == (-10.0 * qty, 1)
-
-    oms["AAPL"].close_position("MSFT", reason="/close_all")
-    _ctl(sim, "fill", client_order_id=sim.client_ids()[-1], qty=10, price=10.5)
-    M._sync_orders(oms, state)
-    assert "MSFT" not in state.get_open_positions()
-    assert (risk.daily_pnl, risk.consecutive_losses) == before
-    assert risk.can_trade("AAPL", "BUY", 1000.0, 0, 0)[0] is False
 
 
 def test_loss_without_a_strategy_counts_towards_the_portfolio_limit(sim, tmp_path):

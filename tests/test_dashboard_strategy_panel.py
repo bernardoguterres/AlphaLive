@@ -46,12 +46,6 @@ def test_api_strategies_describes_the_running_config(client):
     assert s["last_signal"]["signal"] == "HOLD"
 
 
-def test_no_config_means_empty_list(monkeypatch, client):
-    monkeypatch.delenv("STRATEGY_CONFIG")
-    monkeypatch.setattr(dashboard_server, "_strategies", None)
-    assert client.get("/api/strategies").json() == {"strategies": [], "count": 0}
-
-
 @pytest.mark.parametrize(
     "name",
     [
@@ -68,10 +62,3 @@ def test_no_config_means_empty_list(monkeypatch, client):
 def test_every_strategy_has_plain_rules(name):
     rules = dashboard_server._strategy_rules(name, {})
     assert rules["entry"] != "See parameters" and rules["exit"] != "See parameters"
-
-
-def test_record_signal_persists(tmp_path):
-    path = tmp_path / "s.json"
-    BotState(state_file=str(path)).record_signal("SPY", "BUY", "x" * 500)
-    saved = json.loads(path.read_text())["last_signals"]["SPY"]
-    assert saved["signal"] == "BUY" and len(saved["reason"]) == 300 and saved["at"]

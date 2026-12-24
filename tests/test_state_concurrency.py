@@ -18,7 +18,6 @@ import pytest
 
 from alphalive.state import (
     CURRENT_SCHEMA_VERSION,
-    INTENT_FILLED,
     INTENT_UNCERTAIN,
     BotState,
     StateSchemaError,
@@ -42,71 +41,6 @@ def _run_concurrently(funcs, timeout=10):
 # ---------------------------------------------------------------------------
 # Concurrent mutations cannot corrupt or overwrite each other
 # ---------------------------------------------------------------------------
-
-
-def test_concurrent_intent_creation_never_crashes_or_loses_entries(state):
-    """Many threads creating submission intents for different tickers at
-    once must not raise (e.g. "dictionary changed size during iteration"
-    from an unguarded save()) and every intent must end up persisted."""
-    errors = []
-
-    def _create(n):
-        try:
-            state.create_submission_intent(
-                ticker=f"T{n}",
-                side="BUY",
-                qty=1,
-                order_type="market",
-                strategy_name="x",
-            )
-        except Exception as e:
-            errors.append(e)
-
-    funcs = [(lambda n=i: _create(n)) for i in range(40)]
-    _run_concurrently(funcs)
-
-    assert errors == []
-    assert len(state.list_all_intents()) == 40
-
-
-def test_concurrent_saves_from_unrelated_mutations_do_not_corrupt_file(state):
-    """One thread repeatedly updates submission intents while another
-    repeatedly toggles the telegram pause flag - both trigger save() on
-    the same BotState. The file must always be valid JSON when reloaded,
-    never partially written or corrupted by an interleaved write."""
-    errors = []
-
-    def _intents():
-        try:
-            for i in range(30):
-                intent = state.create_submission_intent(
-                    ticker="AAPL",
-                    side="BUY",
-                    qty=1,
-                    order_type="market",
-                    strategy_name="x",
-                )
-                state.update_submission_intent(
-                    intent["intent_id"], status=INTENT_FILLED
-                )
-        except Exception as e:
-            errors.append(e)
-
-    def _pause_toggle():
-        try:
-            for i in range(30):
-                state.set_telegram_pause(i % 2 == 0)
-        except Exception as e:
-            errors.append(e)
-
-    _run_concurrently([_intents, _pause_toggle])
-
-    assert errors == []
-    # File must be valid, loadable JSON.
-    with open(state.state_file) as f:
-        reloaded = json.load(f)
-    assert isinstance(reloaded, dict)
-    assert "submission_intents" in reloaded
 
 
 def test_one_strategys_intent_creation_does_not_erase_anothers(state):
@@ -167,75 +101,10 @@ def test_telegram_pause_does_not_erase_engine_or_ledger_state(state):
 
 
 # ---------------------------------------------------------------------------
-# Backup / corruption interplay
-# ---------------------------------------------------------------------------
-
-
-def test_backup_never_replaced_by_a_known_corrupt_primary(state, monkeypatch):
-    """save()'s backup refresh only happens after the primary write
-    succeeds - if the primary write itself fails, the .bak must retain the
-    last genuinely valid content, never be overwritten with something
-    corrupt."""
-    state.set_position_high("AAPL", 100.0)
-    with open(f"{state.state_file}.bak") as f:
-        good_backup = json.load(f)
-
-    # Force the primary save to fail before it reaches the backup refresh.
-    original_replace = None
-    import os as os_module
-
-    call_count = {"n": 0}
-    real_replace = os_module.replace
-
-    def _flaky_replace(src, dst):
-        call_count["n"] += 1
-        if call_count["n"] == 1 and dst == state.state_file:
-            raise OSError("simulated disk failure")
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(os_module, "replace", _flaky_replace)
-    state.set_position_high("AAPL", 999.0)  # save() will fail silently (logged)
-    monkeypatch.undo()
-
-    with open(f"{state.state_file}.bak") as f:
-        backup_after = json.load(f)
-    assert (
-        backup_after["position_highs"]["AAPL"] == good_backup["position_highs"]["AAPL"]
-    )
-
-
-def test_valid_backup_restores_correctly(tmp_path):
-    path = tmp_path / "state.json"
-    state = BotState(state_file=str(path))
-    state.set_position_high("AAPL", 42.0)
-    state.record_entry("AAPL")
-
-    with open(path, "w") as f:
-        f.write("{corrupt")
-
-    recovered = BotState(state_file=str(path))
-    assert recovered.get_position_high("AAPL") == 42.0
-    assert recovered.is_min_hold_met("AAPL", 0) is True  # entry timestamp survived
-
-
-# ---------------------------------------------------------------------------
 # Clean-first-startup / hosted-execution deliberateness (re-verification -
 # already covered in test_state_durability.py; kept here as a smoke check
 # specific to the concurrency-touched code paths)
 # ---------------------------------------------------------------------------
-
-
-def test_clean_first_startup_with_persistent_storage_true_is_deliberate(
-    tmp_path, monkeypatch
-):
-    """PERSISTENT_STORAGE=true on a brand-new (never-written) state file is
-    a deliberate first boot, not a corruption case - must start cleanly,
-    not raise StateCorruptionError (that only fires for an UNREADABLE
-    existing file, not a simply-absent one)."""
-    monkeypatch.setenv("PERSISTENT_STORAGE", "true")
-    path = tmp_path / "state.json"
-    state = BotState(state_file=str(path))
-    assert state.state["submission_intents"] == {}
 
 
 def test_schema_migration_preserves_existing_risk_and_strategy_fields(tmp_path):

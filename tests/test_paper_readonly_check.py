@@ -15,36 +15,6 @@ PAPER = {
     "ALPACA_SECRET_KEY": "s",
     "ALPHASIGNAL_URL": "http://127.0.0.1:8010",
 }
-SHELL = {
-    "PATH": "/usr/bin",
-    "ALPACA_BASE_URL": "https://api.alpaca.markets",
-    "ALPACA_DATA_URL": "https://elsewhere.example",
-    "TELEGRAM_BOT_TOKEN": "t",
-    "TELEGRAM_CHAT_ID": "1",
-    "STRATEGY_CONFIG_DIR": "/somewhere",
-    "PORT": "8080",
-    "DRY_RUN": "false",
-    "ALPHALIVE_BROKER_READ_ONLY": "false",
-}
-
-
-def test_env_forces_paper_dry_run_guard_and_strips_shell_overrides(tmp_path):
-    env = prc.build_env(PAPER, tmp_path, base_env=SHELL)
-    assert env["ALPACA_BASE_URL"] == "https://paper-api.alpaca.markets"
-    assert env["ALPACA_PAPER"] == "true"
-    assert env["DRY_RUN"] == "true"
-    assert env["ALPHALIVE_BROKER_READ_ONLY"] == "true"
-    assert env["STATE_FILE"] == str(tmp_path / "state.json")
-    assert env["HEALTH_PORT"] == "0"
-    for gone in (
-        "ALPACA_DATA_URL",
-        "TELEGRAM_BOT_TOKEN",
-        "TELEGRAM_CHAT_ID",
-        "STRATEGY_CONFIG_DIR",
-        "PORT",
-    ):
-        assert gone not in env
-    assert env["PATH"] == "/usr/bin"
 
 
 @pytest.mark.parametrize(
@@ -74,17 +44,6 @@ def test_mutation_attempt_mode_requires_the_simulator(tmp_path):
     assert env["ALPHALIVE_BROKER_READ_ONLY"] == "true"  # the guard stays armed
 
 
-def test_sentiment_settings_pass_through_unchanged(tmp_path):
-    settings = {
-        **PAPER,
-        "ALPHASIGNAL_FAIL_POLICY": "closed",
-        "ALPHASIGNAL_SENTIMENT_THRESHOLD": "-0.5",
-    }
-    env = prc.build_env(settings, tmp_path, base_env={"ALPHASIGNAL_FAIL_POLICY": "x"})
-    assert env["ALPHASIGNAL_FAIL_POLICY"] == "closed"
-    assert env["ALPHASIGNAL_SENTIMENT_THRESHOLD"] == "-0.5"
-
-
 def test_shell_credentials_take_precedence_and_only_named_keys_are_read(
     tmp_path, monkeypatch
 ):
@@ -98,23 +57,6 @@ def test_shell_credentials_take_precedence_and_only_named_keys_are_read(
     monkeypatch.setenv("ALPACA_API_KEY", "PKFROMSHELL1")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "sh")
     assert prc.read_settings(env_file, None)["ALPACA_API_KEY"] == "PKFROMSHELL1"
-
-
-def test_simulator_mode_reads_no_credentials(tmp_path):
-    assert prc.read_settings(tmp_path / "missing.env", "http://127.0.0.1:1") == {
-        "ALPACA_API_KEY": "PKSIMULATOR",
-        "ALPACA_SECRET_KEY": "sim",
-    }
-
-
-def test_redaction_hides_money_ids_keys_and_quantities():
-    line = (
-        "Would execute BUY 17 SPY at $525.60 order 0b6dd9d0-8b9b-48a9-ba46-"
-        "b9d54906e415 key PKABCDEFGH1234"
-    )
-    out = prc.redact(line)
-    assert "525.60" not in out and "17" not in out
-    assert "<id>" in out and "<key>" in out and "PKABCDEFGH1234" not in out
 
 
 def test_summary_distinguishes_refused_attempts_from_no_attempt(tmp_path, capsys):

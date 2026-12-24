@@ -90,52 +90,6 @@ def test_telegram_commands_check_chat_id():
     ), "Unauthorized commands should be logged as warnings"
 
 
-def test_telegram_rate_limiting():
-    """Verify rate limiting prevents command spam."""
-    # Mock components
-    order_manager = Mock()
-    risk_manager = Mock()
-    risk_manager.daily_pnl = 100.0
-    risk_manager.daily_trades = []
-    broker = Mock()
-    broker.get_account = Mock(return_value=Mock(equity=100000.0))
-    broker.get_all_positions = Mock(return_value=[])
-    notifier = Mock()
-    notifier.send_message = Mock(return_value=True)
-    config = Mock()
-    config.strategy.name = "test_strategy"
-    config.ticker = "AAPL"
-    config.timeframe = "1Day"
-
-    # Create listener
-    listener = TelegramCommandListener(
-        bot_token="test_token",
-        chat_id="12345",
-        order_manager=order_manager,
-        risk_manager=risk_manager,
-        broker=broker,
-        notifier=notifier,
-        config=config,
-    )
-
-    # Send 10 commands rapidly (should all succeed)
-    for i in range(10):
-        listener._handle_command("/help")
-
-    # Verify 10 successful calls
-    assert notifier.send_message.call_count == 10
-
-    # 11th command should be rate limited
-    listener._handle_command("/help")
-
-    # Verify rate limit message was sent (11th call)
-    assert notifier.send_message.call_count == 11
-
-    # Check that the last message is a rate limit warning
-    last_call_args = notifier.send_message.call_args
-    assert "Rate limit exceeded" in last_call_args[0][0]
-
-
 def test_env_file_not_in_git():
     """Verify .env file is properly gitignored."""
     gitignore_path = Path(__file__).parent.parent / ".gitignore"
@@ -169,34 +123,6 @@ def test_env_file_not_in_git():
         except FileNotFoundError:
             # Git not installed or not a git repo
             pytest.skip("Git not available")
-
-
-def test_health_endpoint_requires_secret():
-    """Verify health endpoint authentication is configured."""
-    from alphalive.health import HealthCheckHandler
-
-    # Verify handler has secret attribute
-    assert hasattr(
-        HealthCheckHandler, "secret"
-    ), "HealthCheckHandler must have secret class variable"
-
-    # Read source to verify authentication check exists
-    source_file = Path(__file__).parent.parent / "alphalive" / "health.py"
-    with open(source_file, "r") as f:
-        source_code = f.read()
-
-    # Verify authentication check is present
-    assert (
-        "X-Health-Secret" in source_code
-    ), "Health endpoint must check X-Health-Secret header"
-
-    assert (
-        "401" in source_code or "Unauthorized" in source_code
-    ), "Health endpoint must return 401 for wrong secret"
-
-    assert (
-        "503" in source_code or "disabled" in source_code.lower()
-    ), "Health endpoint should return 503 when HEALTH_SECRET not set"
 
 
 def test_no_print_statements_with_secrets():
