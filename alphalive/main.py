@@ -2360,6 +2360,7 @@ def main(
 
     # Override with command-line args
     app_config.dry_run = dry_run or app_config.dry_run
+    bot_state.dry_run = app_config.dry_run
     app_config.broker.paper = paper
     # A --dry-run flag (not only the DRY_RUN env var) also arms the
     # read-only broker transport, unless that is set explicitly.

@@ -222,6 +222,14 @@ def test_main_tells_the_warmup_about_open_positions(main_mocks, held):
     assert warmup.call_args.kwargs["positions_open"] is bool(held)
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_main_tells_the_state_about_a_dry_run(main_mocks, dry_run):
+    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
+    with patch.dict("os.environ"):
+        main_module.main(config_path="dummy.json", dry_run=dry_run)
+    assert main_mocks["state"].dry_run is dry_run
+
+
 def test_main_loop_syncs_the_orders_on_every_pass(main_mocks):
     main_mocks["broker"].is_market_open.return_value = True
     main_mocks["sleep"].side_effect = _sleep_raises_after(3)

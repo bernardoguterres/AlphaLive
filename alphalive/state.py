@@ -240,6 +240,7 @@ class BotState:
         # deliberately not part of self.state (never persisted, never
         # migrated); see try_begin_weekly_eval's docstring.
         self._weekly_eval_in_flight = set()
+        self.dry_run = False  # set by main.py, see get_judged_bar()
         self.state_file = state_file or os.environ.get(
             "STATE_FILE", default_state_file_path()
         )
@@ -1086,7 +1087,9 @@ class BotState:
     @_synchronized
     def get_judged_bar(self, ticker: str, strategy: str) -> Optional[str]:
         """Time of the newest bar a completed signal check of this strategy
-        (name and timeframe) has judged, or None."""
+        (name and timeframe) has judged, or None. A dry run keeps its own: the
+        exits it sees are not carried out, so the live bot must find them."""
+        ticker = f"{ticker} (dry run)" if self.dry_run else ticker
         entry = self.state.get("judged_bars", {}).get(ticker)
         if not isinstance(entry, dict) or entry.get("strategy") != strategy:
             return None
@@ -1102,6 +1105,7 @@ class BotState:
     @_synchronized
     def set_judged_bar(self, ticker: str, strategy: str, bar: str) -> None:
         """Kept in memory; the next save() writes it."""
+        ticker = f"{ticker} (dry run)" if self.dry_run else ticker
         entry = {"strategy": strategy, "bar": bar}
         self.state.setdefault("judged_bars", {})[ticker] = entry
 

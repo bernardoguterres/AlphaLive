@@ -290,6 +290,24 @@ def test_kept_position_has_no_sell_waiting_any_more(sample_strategy_dict, tmp_pa
     assert not bot.rig.state.has_pending_exit(bot.rig.ticker)
 
 
+def test_dry_run_leaves_the_missed_bars_for_the_live_bot(
+    sample_strategy_dict, tmp_path
+):
+    """One day with DRY_RUN=true on the state file of the live bot used up the
+    exit of that day: the live bot kept the position."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
+    bot.morning(10)
+    bot.rig.state.dry_run = True
+    bot.rig.outcomes = [{"status": "success", "order_status": "dry_run"}]
+    bot.morning(11)
+    assert bot.rig.ticker in bot.rig.state.get_open_positions()
+    assert bot.seen == ["01-09", "01-10"]
+    bot.rig.state.dry_run = False
+    bot.morning(12)
+    assert bot.rig.ticker not in bot.rig.state.get_open_positions()
+    assert bot.seen == ["01-09", "01-10", "01-10", "01-11"]
+
+
 def test_taking_the_start_back_leaves_a_later_position_alone(tmp_path):
     state = BotState(str(tmp_path / "state.json"))
     state.record_position_open("AAPL", 10, 100.0)
