@@ -356,16 +356,22 @@ class BotState:
         try:
             with open(backup_path, "r") as f:
                 backup = json.load(f)
-            if isinstance(backup, dict):
-                schema_version = backup.get("schema_version", 1)
-                if schema_version <= CURRENT_SCHEMA_VERSION:
-                    logger.warning(
-                        f"State file {self.state_file} is {detail}. Restored last "
-                        f"valid backup from {backup_path}."
-                    )
-                    return self._migrate(backup, schema_version)
         except Exception:
-            pass
+            backup = None
+        if isinstance(backup, dict):
+            schema_version = backup.get("schema_version", 1)
+            if schema_version > CURRENT_SCHEMA_VERSION:
+                raise StateSchemaError(
+                    f"State file {self.state_file} is {detail}, and its backup has "
+                    f"schema_version={schema_version}, newer than this build "
+                    f"supports (max {CURRENT_SCHEMA_VERSION}). Refusing to start "
+                    f"without it - upgrade AlphaLive."
+                )
+            logger.warning(
+                f"State file {self.state_file} is {detail}. Restored last "
+                f"valid backup from {backup_path}."
+            )
+            return self._migrate(backup, schema_version)
 
         try:
             persistent_storage = read_bool_env("PERSISTENT_STORAGE", default=False)

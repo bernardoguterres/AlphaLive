@@ -16,7 +16,13 @@ import time
 
 import pytest
 
-from alphalive.state import BotState, INTENT_FILLED, INTENT_UNCERTAIN
+from alphalive.state import (
+    CURRENT_SCHEMA_VERSION,
+    INTENT_FILLED,
+    INTENT_UNCERTAIN,
+    BotState,
+    StateSchemaError,
+)
 
 
 @pytest.fixture
@@ -256,3 +262,12 @@ def test_schema_migration_preserves_existing_risk_and_strategy_fields(tmp_path):
     assert state.state["submission_intents"] == {}
     assert state.state["weekly_eval_keys"] == {}
     assert state.state["telegram_paused"] is False
+
+
+def test_backup_from_a_newer_build_is_refused_like_the_file_itself(tmp_path):
+    """It was ignored, and the bot started blank: no pause, no losses today."""
+    path = tmp_path / "state.json"
+    backup = {"schema_version": CURRENT_SCHEMA_VERSION + 1, "telegram_paused": True}
+    (tmp_path / "state.json.bak").write_text(json.dumps(backup))
+    with pytest.raises(StateSchemaError):
+        BotState(str(path))
