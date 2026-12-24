@@ -5,6 +5,7 @@ Provides reusable test fixtures for AlphaLive tests.
 """
 
 import json
+import os as _os
 import socket as _socket
 from datetime import datetime
 from pathlib import Path
@@ -467,3 +468,12 @@ def _guarded_connect_ex(self, address):
 # (notifier retries, listeners) can outlive the test that started them.
 _socket.socket.connect = _guarded_connect
 _socket.socket.connect_ex = _guarded_connect_ex
+
+# A proxy set in the environment usually listens on loopback, so requests left
+# through it (Telegram and Alpaca were reached this way). Point every proxy
+# variable at a closed port instead. Child processes inherit this, which is
+# their only guard: the socket patch above does not reach them.
+for _name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+    _os.environ[_name] = _os.environ[_name.lower()] = "http://127.0.0.1:9"
+for _name in ("NO_PROXY", "no_proxy"):
+    _os.environ[_name] = "127.0.0.1,localhost,::1"
