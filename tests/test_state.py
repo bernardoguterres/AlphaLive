@@ -602,3 +602,28 @@ def test_folder_that_cannot_be_flushed_is_no_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", files_only)
     assert state.save() is True
+
+
+def test_the_whole_state_has_left_python_before_it_is_made_durable(
+    tmp_path, monkeypatch
+):
+    """fsync only writes what the file object has already handed over."""
+    path = tmp_path / "state.json"
+    state = BotState(str(path))
+    sizes = []
+    fsync = os.fsync
+
+    def note_size(fd):
+        sizes.append(os.fstat(fd).st_size)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", note_size)
+    state.set_position_high("AAPL", 100.0)
+    assert sizes[0] == path.stat().st_size > 0
+
+
+def test_judged_bar_of_an_older_version_counts_as_unknown(tmp_path):
+    """It named no strategy, so it cannot tell whose bar it was."""
+    state = BotState(str(tmp_path / "state.json"))
+    state.state["judged_bars"] = {"AAPL": "2024-01-09 00:00:00-05:00"}
+    assert state.get_judged_bar("AAPL", "ma_crossover/1Day") is None

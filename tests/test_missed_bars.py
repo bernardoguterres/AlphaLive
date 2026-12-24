@@ -275,6 +275,39 @@ def test_purchase_booked_after_an_outage_dates_from_its_decision(tmp_path):
     assert state.get_open_positions()["AAPL"]["opened_at"] == position["opened_at"]
 
 
+def test_missed_entry_signal_alone_does_not_restart_the_time_held(
+    sample_strategy_dict, tmp_path
+):
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "BUY"})
+    bot.morning(10)
+    bot.morning(12)
+    position = bot.rig.state.get_open_positions()[bot.rig.ticker]
+    assert "held_since" not in position
+
+
+@pytest.mark.parametrize("missed, synced", [("HOLD", 1), ("SELL", 0)])
+def test_engine_stays_out_after_a_missed_exit(
+    sample_strategy_dict, tmp_path, missed, synced
+):
+    """Set back to "long" by the ledger, it could not see the new entry on the
+    newest bar, and the position was sold although the strategy was in again."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": missed})
+    bot.morning(10)
+    engine = bot.rig.engines[bot.rig.ticker]
+    judge = engine.generate_signal.side_effect
+    syncs = []
+
+    def decide(df, **kwargs):
+        if f"{df.index[-1]:%m-%d}" == "01-11":
+            syncs.append(engine.sync_position.call_count)
+        return judge(df, **kwargs)
+
+    engine.generate_signal.side_effect = decide
+    engine.sync_position.reset_mock()
+    bot.morning(12)
+    assert syncs[0] == synced
+
+
 def test_split_does_not_forget_that_the_strategy_bought_again(tmp_path):
     state = BotState(str(tmp_path / "state.json"))
     state.record_position_open("AAPL", 10, 100.0)
