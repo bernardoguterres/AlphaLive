@@ -60,7 +60,9 @@ def strategy_history_bars(params: dict) -> int:
     The longest rolling window has to fill, and then leave bars over: several
     strategies work out their current position by replaying the window. RSI is
     smoothed over all earlier bars; after 14 periods the part that is missing
-    weighs less than one millionth.
+    weighs less than one millionth. A replay starts flat, so it needs a few
+    whole trades, each as long as the holding limit and cooldown, to end up
+    with the same position as the full history.
     """
 
     def largest(*keys):
@@ -77,7 +79,10 @@ def strategy_history_bars(params: dict) -> int:
         "slow_sma",
     )
     window = max(window, largest("trend_sma") + largest("trend_lookback"))
-    return max(window + _REPLAY_BARS, 14 * largest("rsi_period", "period") + 1)
+    replay = max(
+        _REPLAY_BARS, 3 * (largest("max_holding_days") + largest("cooldown_days"))
+    )
+    return max(window + replay, 14 * largest("rsi_period", "period") + 1)
 
 
 def bear_market_filter_bars(strategy_name: str, params: dict) -> int:

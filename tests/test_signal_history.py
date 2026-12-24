@@ -148,6 +148,26 @@ def test_long_periods_decide_the_same_as_the_full_history(name, params):
             assert live["indicators"][key] == pytest.approx(value, abs=0.02), key
 
 
+def test_long_holding_limit_does_not_lose_the_sell():
+    """The window is replayed from a flat position. With a holding limit longer
+    than the window, the replay had not seen the entry and never sold."""
+    params = {
+        "period": 14,
+        "oversold": 30,
+        "overbought": 85,
+        "max_holding_days": 250,
+        "stop_loss_atr_mult": 10.0,
+        "cooldown_days": 3,
+    }
+    config = _config("rsi_mean_reversion", params, bear_market_filter=False)
+    history = _bars(_random_walk(26, 2400)).iloc[:2074]
+    assert SignalEngine(config).generate_signal(history)["signal"] == "SELL"
+    assert _live(config, history)["signal"] == "SELL"
+    # Usual limits do not need more bars than before.
+    usual = _config("rsi_mean_reversion", {**params, "max_holding_days": 40})
+    assert _signal_lookback(usual, 200) <= 221
+
+
 def test_weekly_strategy_loads_its_own_filter_history():
     config = _config("greenblatt_weekly", {"slow_sma": 200, "fast_sma": 50}, "1Week")
     assert _signal_lookback(config, 200) >= 221
