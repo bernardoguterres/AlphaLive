@@ -3288,6 +3288,36 @@ def test_run_startup_warmup_daily_stale_while_closed_still_exits(
         )
 
 
+@pytest.mark.parametrize("timeframe", ["15Min", "1Day"])
+def test_stale_data_of_one_stock_does_not_leave_positions_without_stops(
+    sample_strategy_config, timeframe
+):
+    """A halted stock has no new bars. The bot ended at every start, and the
+    stops of all other positions with it."""
+    halted = sample_strategy_config.model_copy(update={"timeframe": timeframe})
+    other = halted.model_copy(update={"ticker": "MSFT", "timeframe": "1Day"})
+    market_data, notifier = Mock(), Mock()
+    bars = pd.DataFrame({"close": [1.0] * 300})
+    market_data.get_latest_bars.side_effect = [DataStaleError("stale"), bars]
+    engine = Mock()
+    engine.generate_signal.return_value = {
+        "signal": "HOLD",
+        "reason": "x",
+        "confidence": 0.0,
+    }
+    main_module._run_startup_warmup(
+        [halted, other],
+        market_data,
+        {halted.ticker: Mock(), "MSFT": engine},
+        notifier,
+        market_open=True,
+        positions_open=True,
+    )
+    assert market_data.get_latest_bars.call_count == 2
+    (alert,) = notifier.send_error_alert.call_args_list
+    assert "no signal check until its data is current" in alert[0][0]
+
+
 def test_startup_reports_positions_and_orders_without_a_strategy(real_bot_state):
     """A strategy taken out of the configuration left its position behind. The
     bot adopted it, but nothing watched its stop-loss and nobody was told."""

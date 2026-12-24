@@ -694,6 +694,14 @@ def _missed_bars(strat_cfg, df, bot_state):
     return df.index[(df.index > pd.Timestamp(judged)) & (df.index < df.index[-1])]
 
 
+def _judged_until(strat_cfg, bot_state) -> Optional[pd.Timestamp]:
+    """End of the last bar this strategy has judged, None before the first."""
+    judged = bot_state.get_judged_bar(strat_cfg.ticker, _strategy_key(strat_cfg))
+    if not isinstance(judged, str):
+        return None
+    return pd.Timestamp(judged) + BAR_LENGTH[strat_cfg.timeframe]
+
+
 def _undecided(result: dict) -> bool:
     """No decision: an error, or too few bars in the answer of the data feed."""
     return result.get("failed") is True or not result.get("warmup_complete", True)
@@ -859,6 +867,7 @@ def _run_startup_warmup(
     signal_engine_map: dict,
     notifier,
     market_open: bool | None = True,
+    positions_open: bool = False,
 ) -> None:
     """Fetch and validate startup bars for every strategy before the first signal check.
 
@@ -866,7 +875,11 @@ def _run_startup_warmup(
     strategy while the market is closed (market_open is False): its newest
     bar is then legitimately hours old, and every signal check re-checks
     freshness during the session anyway. A restart outside market hours used
-    to stop an intraday bot for good."""
+    to stop an intraday bot for good.
+
+    With an open position (positions_open) it does not exit either: one stock
+    without new prices, for example in a trading halt, would leave the stops of
+    all positions unwatched."""
     logger.info("Running startup data backfill and warmup validation...")
     for strategy_config in all_strategy_configs:
         ticker = strategy_config.ticker
@@ -920,6 +933,14 @@ def _run_startup_warmup(
                     f"Startup warmup for {ticker} skipped: market closed, so the last "
                     f"{strategy_config.timeframe} bar is old ({e}). Freshness is "
                     "checked again at every signal check once the market opens."
+                )
+                continue
+            if positions_open:
+                logger.error(f"Startup with old data for {ticker}: {e}")
+                notifier.send_error_alert(
+                    f"⚠️ {ticker} has no current price bars: {e}\nThe bot starts "
+                    f"anyway, because open positions need their stops. {ticker} gets "
+                    f"no signal check until its data is current again."
                 )
                 continue
             logger.critical(f"Startup data staleness for {ticker}: {e}")
@@ -1247,6 +1268,10 @@ def _check_signal_for_strategy(
     else:
         pass_key = ("pass", strat_cfg.ticker)
         previous_pass = last_signal_check_map.get(pass_key)
+        if previous_pass is None:
+            # First pass of the day or of this process: a bar that has ended
+            # since the last check is due now, not at the next full hour.
+            previous_pass = _judged_until(strat_cfg, bot_state)
         last_signal_check_map[pass_key] = now_et
         if should_run_signal_check(
             strat_cfg.timeframe,
@@ -1337,17 +1362,35 @@ def _check_signal_for_strategy(
                 logger.info(f"{strat_cfg.ticker}: bar of {missing_bar} is not there yet")
                 finish_incomplete_check(late_bar=True)
                 return
+            judged_until = _judged_until(strat_cfg, bot_state)
+            nothing_new = judged_until is not None and (
+                df.index[-1] + BAR_LENGTH[strat_cfg.timeframe] <= judged_until
+            )
             logger.warning(
-                f"{strat_cfg.ticker}: bar of {missing_bar} did not arrive, deciding "
-                f"on the one of {df.index[-1]}"
+                f"{strat_cfg.ticker}: bar of {missing_bar} did not arrive, "
+                + ("the one of " if nothing_new else "deciding on the one of ")
+                + str(df.index[-1])
+                + (" was judged before" if nothing_new else "")
             )
             if strat_cfg.timeframe == "1Day":
                 notifier.send_error_alert(
                     f"⚠️ {strat_cfg.ticker}: there is no price bar for "
-                    f"{missing_bar:%Y-%m-%d}. Today's decision uses the bar of "
-                    f"{df.index[-1]:%Y-%m-%d}. This is right if the exchange was "
-                    f"closed that day."
+                    f"{missing_bar:%Y-%m-%d}. "
+                    + (
+                        f"The bar of {df.index[-1]:%Y-%m-%d} was already used, so "
+                        f"there is no new decision today."
+                        if nothing_new
+                        else f"Today's decision uses the bar of {df.index[-1]:%Y-%m-%d}."
+                    )
+                    + " This is right if the exchange was closed that day."
                 )
+            if nothing_new:
+                # Its signal was acted on. A second BUY could undo a stop-loss.
+                _mark_periodic_check_done(
+                    strat_cfg, now_et, morning_checks_done, bot_state, notifier
+                )
+                check_finished()
+                return
 
         # CRITICAL: Corporate action detection (splits, special dividends).
         # >20% overnight move without volume surge = likely split. Skip to
@@ -2516,6 +2559,7 @@ def main(
         signal_engine_map,
         notifier,
         market_open=_market_open_at_start,
+        positions_open=bool(bot_state.get_open_positions()),
     )
 
     # 3. Send startup message

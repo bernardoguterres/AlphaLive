@@ -1,4 +1,4 @@
-"""Regular full-day closures of the New York Stock Exchange.
+"""Regular full-day closures and early closes of the New York Stock Exchange.
 
 Rule-based, so it needs no network and no yearly update. One-off closures
 (storms, days of mourning) are not known here: callers must stay safe when a
@@ -51,3 +51,12 @@ def nyse_holidays(year: int) -> frozenset:
 
 def is_nyse_holiday(day: date) -> bool:
     return day in nyse_holidays(day.year)
+
+
+def is_nyse_early_close(day: date) -> bool:
+    """Trading ends at 13:00 on the day before Independence Day, the day after
+    Thanksgiving and Christmas Eve, when these are trading days."""
+    if day.weekday() >= 5 or is_nyse_holiday(day):
+        return False
+    after_thanksgiving = (Timestamp(_nth(day.year, 11, TH(4))) + Day(1)).date()
+    return (day.month, day.day) in ((7, 3), (12, 24)) or day == after_thanksgiving

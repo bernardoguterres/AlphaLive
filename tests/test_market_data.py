@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import Mock, patch, MagicMock
 
+from alphalive.utils.market_holidays import is_nyse_early_close
 from alphalive.data.market_data import MarketDataFetcher, DataStaleError
 from alpaca.common.exceptions import APIError as AlpacaAPIError
 
@@ -282,7 +283,8 @@ def test_data_stale_error_15min(market_data_fetcher, mock_alpaca_client):
     """Test DataStaleError for 15Min timeframe."""
     # Last bar STARTED 60 min ago (ended 45 min ago): more than one full
     # 15-min interval + 5 min grace past its completion -> stale.
-    stale_time = datetime.now(ET) - timedelta(minutes=60)
+    now = datetime(2026, 10, 14, 13, 0, tzinfo=ET)
+    stale_time = now - timedelta(minutes=60)
     dates = pd.date_range(
         start=stale_time - timedelta(hours=10), end=stale_time, freq="15min"
     )
@@ -306,16 +308,19 @@ def test_data_stale_error_15min(market_data_fetcher, mock_alpaca_client):
     mock_bars.df = df
     mock_alpaca_client.get_stock_bars.return_value = mock_bars
 
-    with pytest.raises(
-        DataStaleError, match="past its last completed bar.*limit: 20 min"
-    ):
-        market_data_fetcher.get_latest_bars("AAPL", "15Min", lookback_bars=30)
+    with patch("alphalive.data.market_data.datetime", wraps=datetime) as clock:
+        clock.now.return_value = now
+        with pytest.raises(
+            DataStaleError, match="past its last completed bar.*limit: 20 min"
+        ):
+            market_data_fetcher.get_latest_bars("AAPL", "15Min", lookback_bars=30)
 
 
 def test_data_stale_error_1hour(market_data_fetcher, mock_alpaca_client):
     """Test DataStaleError for 1Hour timeframe."""
     # Last bar started 3h ago (ended 2h ago) -> beyond 60 + 15 min.
-    stale_time = datetime.now(ET) - timedelta(hours=3)
+    now = datetime(2026, 10, 14, 13, 0, tzinfo=ET)
+    stale_time = now - timedelta(hours=3)
     dates = pd.date_range(
         start=stale_time - timedelta(hours=50), end=stale_time, freq="1h"
     )
@@ -339,10 +344,12 @@ def test_data_stale_error_1hour(market_data_fetcher, mock_alpaca_client):
     mock_bars.df = df
     mock_alpaca_client.get_stock_bars.return_value = mock_bars
 
-    with pytest.raises(
-        DataStaleError, match="past its last completed bar.*limit: 75 min"
-    ):
-        market_data_fetcher.get_latest_bars("AAPL", "1Hour", lookback_bars=30)
+    with patch("alphalive.data.market_data.datetime", wraps=datetime) as clock:
+        clock.now.return_value = now
+        with pytest.raises(
+            DataStaleError, match="past its last completed bar.*limit: 75 min"
+        ):
+            market_data_fetcher.get_latest_bars("AAPL", "1Hour", lookback_bars=30)
 
 
 def test_get_current_price_success(market_data_fetcher, mock_alpaca_client):
@@ -613,3 +620,103 @@ def test_bars_requested_with_full_adjustment(
     market_data_fetcher.get_latest_bars("AAPL", "1Day", lookback_bars=50)
     req = mock_alpaca_client.get_stock_bars.call_args[0][0]
     assert req.adjustment == Adjustment.ALL
+
+
+# ---------------------------------------------------------------------------
+# Intraday bars around the open: nights, weekends and holidays are no delay
+# ---------------------------------------------------------------------------
+
+
+def _intraday(fetcher, client, timeframe, last_bar, now):
+    """The answer to a request at `now` when `last_bar` is the newest bar."""
+    step = "15min" if timeframe == "15Min" else "1h"
+    index = pd.date_range(end=pd.Timestamp(last_bar, tz=ET), periods=60, freq=step)
+    bars = pd.DataFrame(
+        {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000},
+        index=pd.MultiIndex.from_product([["AAPL"], index]),
+    )
+    client.get_stock_bars.return_value = Mock(df=bars)
+    with patch("alphalive.data.market_data.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.fromisoformat(now).replace(tzinfo=ET)
+        return fetcher.get_latest_bars("AAPL", timeframe, lookback_bars=40)
+
+
+@pytest.mark.parametrize(
+    "timeframe, last_bar, now",
+    [
+        ("15Min", "2026-10-14 15:45", "2026-10-15T09:30:05"),
+        ("15Min", "2026-10-14 15:45", "2026-10-15T09:44:59"),
+        ("1Hour", "2026-10-14 15:00", "2026-10-15T09:30:05"),
+        ("1Hour", "2026-10-14 15:00", "2026-10-15T09:59:59"),
+        ("15Min", "2026-10-16 15:45", "2026-10-19T09:31:00"),  # weekend
+        ("15Min", "2026-11-25 15:45", "2026-11-27T09:31:00"),  # Thanksgiving
+        ("1Hour", "2026-11-27 12:00", "2026-11-30T09:31:00"),  # closed at 13:00
+        ("15Min", "2026-11-27 12:45", "2026-11-30T09:31:00"),
+        ("1Hour", "2026-10-30 15:00", "2026-11-02T09:31:00"),  # clocks went back
+        ("15Min", "2026-10-14 15:45", "2026-10-15T07:00:00"),
+    ],
+)
+def test_last_bar_of_the_session_before_is_current_at_the_open(
+    market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now
+):
+    bars = _intraday(market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now)
+    assert bars.index[-1] == pd.Timestamp(last_bar, tz=ET)
+    assert "missing_bar" not in bars.attrs
+
+
+@pytest.mark.parametrize(
+    "timeframe, last_bar, now",
+    [
+        ("15Min", "2026-10-14 15:15", "2026-10-15T09:30:05"),
+        ("15Min", "2026-10-14 15:45", "2026-10-15T09:51:00"),
+        ("1Hour", "2026-10-14 13:00", "2026-10-15T09:30:05"),
+        ("1Hour", "2026-10-14 15:00", "2026-10-15T10:46:00"),
+        ("15Min", "2026-10-13 15:45", "2026-10-15T09:30:05"),
+        ("15Min", "2026-11-24 15:45", "2026-11-27T09:30:05"),
+        ("15Min", "2026-10-14 12:45", "2026-10-15T09:30:05"),  # not an early close
+        ("15Min", "2026-10-14 15:15", "2026-10-14T18:00:00"),
+    ],
+)
+def test_intraday_data_that_lacks_trading_time_is_stale(
+    market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now
+):
+    with pytest.raises(DataStaleError, match="trading minutes past"):
+        _intraday(market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now)
+
+
+@pytest.mark.parametrize(
+    "timeframe, last_bar, now, missing",
+    [
+        ("15Min", "2026-10-14 15:30", "2026-10-15T09:30:05", "2026-10-14 15:45"),
+        ("1Hour", "2026-10-14 14:00", "2026-10-15T09:30:05", "2026-10-14 15:00"),
+        ("15Min", "2026-11-27 12:30", "2026-11-30T09:30:05", "2026-11-27 12:45"),
+        ("15Min", "2026-10-14 15:45", "2026-10-15T09:45:05", "2026-10-15 09:30"),
+        ("1Hour", "2026-10-14 15:00", "2026-10-15T10:00:05", "2026-10-15 09:00"),
+    ],
+)
+def test_late_last_bar_of_the_session_before_is_reported_as_missing(
+    market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now, missing
+):
+    bars = _intraday(market_data_fetcher, mock_alpaca_client, timeframe, last_bar, now)
+    assert bars.attrs["missing_bar"] == pd.Timestamp(missing, tz=ET)
+
+
+def test_early_closes_of_the_exchange():
+    """Published by the NYSE for these years."""
+    days = {
+        d.date().isoformat()
+        for d in pd.date_range("2018-01-01", "2027-12-31")
+        if is_nyse_early_close(d.date())
+    }
+    assert days == {
+        "2018-07-03", "2018-11-23", "2018-12-24",
+        "2019-07-03", "2019-11-29", "2019-12-24",
+        "2020-11-27", "2020-12-24",
+        "2021-11-26",
+        "2022-11-25",
+        "2023-07-03", "2023-11-24",
+        "2024-07-03", "2024-11-29", "2024-12-24",
+        "2025-07-03", "2025-11-28", "2025-12-24",
+        "2026-11-27", "2026-12-24",
+        "2027-11-26",
+    }  # fmt: skip

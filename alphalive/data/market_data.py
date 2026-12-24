@@ -25,7 +25,7 @@ Signal-data policy (2026-10 repair):
 import logging
 import math
 import os
-from datetime import datetime, time as _time, timedelta
+from datetime import date, datetime, time as _time, timedelta
 from math import ceil
 from typing import Optional, Callable, Any
 from zoneinfo import ZoneInfo
@@ -38,7 +38,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.common.exceptions import APIError as AlpacaAPIError
 
 from alphalive.broker.transport import install_request_timeout
-from alphalive.utils.market_holidays import is_nyse_holiday
+from alphalive.utils.market_holidays import is_nyse_early_close, is_nyse_holiday
 from alphalive.utils.retry import RetryDecision, RetryOutcome, retry_with_backoff
 
 logger = logging.getLogger(__name__)
@@ -48,8 +48,34 @@ ET = ZoneInfo("America/New_York")
 # Regular US equity market close (ET) - the session-completion boundary
 # _resample_to_weekly uses when an explicit as_of falls on the trailing
 # week's own Friday (see that method's docstring). Ordinary session close
-# only; no early-close-calendar awareness exists in this codebase.
+# only: daily and weekly bars do not count as complete sooner on an early close.
 _MARKET_CLOSE_TIME = _time(16, 0)
+_MARKET_OPEN_TIME = _time(9, 30)
+_EARLY_CLOSE_TIME = _time(13, 0)
+
+
+def _session(day: date) -> Optional[tuple]:
+    """Open and close of the regular session on `day` in ET, None without one."""
+    if day.weekday() >= 5 or is_nyse_holiday(day):
+        return None
+    close = _EARLY_CLOSE_TIME if is_nyse_early_close(day) else _MARKET_CLOSE_TIME
+    return (
+        pd.Timestamp.combine(day, _MARKET_OPEN_TIME).tz_localize(ET),
+        pd.Timestamp.combine(day, close).tz_localize(ET),
+    )
+
+
+def _trading_minutes(start: pd.Timestamp, end: pd.Timestamp) -> float:
+    """Regular trading time between two times: no nights, weekends or holidays."""
+    start, end = start.tz_convert(ET), end.tz_convert(ET)
+    seconds, day = 0.0, start.date()
+    while day <= end.date():
+        session = _session(day)
+        if session:
+            part = min(end, session[1]) - max(start, session[0])
+            seconds += max(0.0, part.total_seconds())
+        day += timedelta(days=1)
+    return seconds / 60
 
 
 def fetch_tf_name(timeframe: str) -> str:
@@ -76,12 +102,18 @@ def missing_newest_bar(
             day -= pd.Timedelta(days=1)
         return day if df.index[-1].date() < day.date() else None
     if timeframe in ("15Min", "1Hour"):
-        if now_ts.weekday() >= 5 or is_nyse_holiday(now_ts.date()) or closed_today:
+        session = _session(now_ts.date())
+        if session is None or now_ts >= session[1]:
             return None
         step = pd.Timedelta(minutes=15 if timeframe == "15Min" else 60)
         end = now_ts.floor(step)
-        if end <= now_ts.normalize() + pd.Timedelta(hours=9, minutes=30):
-            return None  # nothing of today's session has completed yet
+        if end <= session[0]:
+            # Nothing of today's session has completed yet: the last bar of the
+            # session before.
+            day = now_ts.date() - timedelta(days=1)
+            while _session(day) is None:
+                day -= timedelta(days=1)
+            end = _session(day)[1]
         return end - step if df.index[-1] < end - step else None
     return None
 
@@ -394,15 +426,17 @@ class MarketDataFetcher:
         # Check staleness thresholds. Intraday bars are labelled at interval
         # START and only completed bars reach here, so measure from the bar's
         # END: one full interval may legitimately have elapsed since (the
-        # current one is still forming), plus a feed-delay grace.
+        # current one is still forming), plus a feed-delay grace. Only trading time
+        # counts: at the open, the last bar of the session before is current.
         if timeframe in ("15Min", "1Hour"):
             step = 15 if timeframe == "15Min" else 60
             grace = 5 if timeframe == "15Min" else 15
-            since_end = age_minutes - step
+            bar_end = last_bar_time + pd.Timedelta(minutes=step)
+            since_end = _trading_minutes(bar_end, pd.Timestamp(now))
             if since_end > step + grace:
                 raise DataStaleError(
-                    f"{ticker} data is {since_end:.1f} minutes past its last completed "
-                    f"bar (limit: {step + grace} min for {timeframe} timeframe). "
+                    f"{ticker} data is {since_end:.1f} trading minutes past its last "
+                    f"completed bar (limit: {step + grace} min for {timeframe} timeframe). "
                     f"Last bar: {last_bar_time.strftime('%Y-%m-%d %H:%M:%S %Z')}. "
                     f"Market may be closed or data feed delayed."
                 )
@@ -477,7 +511,7 @@ class MarketDataFetcher:
         a bar dated today is complete only from 16:00 ET; anything dated
         after today is dropped. Intraday bars (labelled at interval start):
         complete once start + interval <= now. Regular-session close only -
-        no early-close calendar exists in this codebase.
+        daily bars do not count as complete sooner on an early close.
         """
         if df.empty:
             return df
@@ -584,11 +618,9 @@ class MarketDataFetcher:
         When `as_of` is omitted, only the data-driven check applies (no
         clock to reference - matches the historical/backtest-fixture use
         case, where "session completion" isn't a meaningful concept
-        without a wall-clock evaluation time). No early-close-calendar
-        awareness exists in this codebase (no market-calendar abstraction
-        is available here beyond broker.is_market_open() at the main-loop
-        level) - a genuine early close is not specially handled and is a
-        documented limitation, not silently guessed at.
+        without a wall-clock evaluation time). Early closes are not
+        specially handled here: a documented limitation, not silently
+        guessed at.
         """
         weekly = (
             df.resample("W-FRI")

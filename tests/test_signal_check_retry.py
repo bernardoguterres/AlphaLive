@@ -823,3 +823,112 @@ def test_planned_repeat_that_never_ran_is_reported(
     assert provider.seen == []
     (alert,) = rig.notifier.send_error_alert.call_args_list
     assert rig.ticker in alert[0][0] and "no signal check" in alert[0][0]
+
+
+def _regular_hours(index, step):
+    """Only the bars of the regular session, as they are labelled by Alpaca."""
+    first = "09:00" if step == pd.Timedelta(hours=1) else "09:30"
+    return index[index.indexer_between_time(first, "15:59")]
+
+
+def _run_sessions(rig, clock, days, seconds=30):
+    """Every pass of the main loop from 09:30 to 16:00. Returns when a check
+    asked for bars."""
+    asked = []
+    for day in days:
+        clock.now = datetime.fromisoformat(f"{day}T09:30:02").replace(tzinfo=ET)
+        rig.last_checks.clear()  # the main loop does this for a new day
+        while clock.now.hour < 16:
+            before = rig.engines[rig.ticker].generate_signal.call_count
+            rig.tick(clock.now)
+            if rig.engines[rig.ticker].generate_signal.call_count > before:
+                asked.append(f"{clock.now:%d %H:%M}")
+            clock.now += timedelta(seconds=seconds)
+    return asked
+
+
+@pytest.mark.parametrize("timeframe, freq", [("1Hour", "1h"), ("15Min", "15min")])
+def test_last_bar_of_the_day_is_decided_on_at_the_next_open(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, freq
+):
+    """It was refused as old at 09:30, judged as a missed bar one bar later, and
+    a BUY on it was lost."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe=timeframe)
+    clock = Clock(monkeypatch, OPEN)
+    provider = _Provider(rig, monkeypatch, clock, freq, pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real().loc[
+        lambda df: _regular_hours(df.index, provider.step)
+    ]
+    asked = _run_sessions(rig, clock, ["2024-01-09", "2024-01-10"])
+    second_day = [f"{t:%d %H:%M}" for t in provider.seen if t.day == 10]
+    first = "09:00" if freq == "1h" else "09:30"
+    last = "15:00" if freq == "1h" else "15:45"
+    assert asked[[a[:2] for a in asked].index("10")] == "10 09:30"
+    assert provider.seen.count(pd.Timestamp(f"2024-01-09 {last}", tz=ET)) == 1
+    assert second_day[0] == f"10 {first}"
+    assert len(provider.seen) == len(set(provider.seen))
+    rig.notifier.send_error_alert.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "restart, asked", [("10:20", []), ("11:20", ["11:20"]), ("11:59", ["11:59"])]
+)
+def test_restart_in_the_middle_of_a_bar_checks_only_what_is_new(
+    sample_strategy_dict, tmp_path, monkeypatch, restart, asked
+):
+    """The bar of 09:00 was judged at 10:00. A bot that was off at 11:00 waited
+    until 12:00 with the bar of 10:00."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="1Hour")
+    clock = Clock(monkeypatch, OPEN)
+    provider = _Provider(rig, monkeypatch, clock, "1h", pd.Timedelta(0))
+    clock.now = OPEN.replace(hour=10, minute=0, second=3)
+    rig.tick(clock.now)
+    assert [f"{t:%H:%M}" for t in provider.seen] == ["09:00"]
+    hour, minute = map(int, restart.split(":"))
+    clock.now = OPEN.replace(hour=hour, minute=minute, second=0)
+    rig.last_checks = {}  # a new process
+    checked = []
+    while clock.now < OPEN.replace(hour=hour + 1, minute=0):
+        before = len(provider.seen)
+        rig.tick(clock.now)
+        if len(provider.seen) > before:
+            checked.append(f"{clock.now:%H:%M}")
+        clock.now += timedelta(seconds=30)
+    assert checked == asked
+    assert [f"{t:%H:%M}" for t in provider.seen[1:]] == ["10:00"] * len(asked)
+
+
+@pytest.mark.parametrize("timeframe, freq", [("1Day", None), ("15Min", "15min")])
+def test_bar_that_was_judged_before_is_not_judged_again(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, freq
+):
+    """The newest bar never comes, so the bar before it is the last one. A BUY
+    on it was carried out in the check before; the position may have been
+    stopped out since."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe=timeframe)
+    clock = Clock(monkeypatch, OPEN.replace(day=8))
+    provider = _Provider(rig, monkeypatch, clock, freq, pd.Timedelta(0))
+    real, gap = provider.bars, "2024-01-08" if freq is None else "2024-01-09 11:00"
+    provider.bars = lambda: real()[
+        lambda df: df.index != pd.Timestamp(gap, tz=ET)
+    ]
+    if freq is None:
+        rig.tick(clock.now)  # Monday, on the bar of Friday
+        clock.now, end = OPEN, OPEN.replace(minute=59)
+        rig.done, rig.last_checks = set(), {}
+    else:
+        clock.now = OPEN.replace(hour=11, minute=0, second=3)
+        rig.tick(clock.now)
+        clock.now, end = OPEN.replace(hour=11, minute=15), OPEN.replace(hour=11, minute=29)
+    assert len(provider.seen) == 1
+    while clock.now < end:
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    assert len(provider.seen) == 1
+    alerts = [c[0][0] for c in rig.notifier.send_error_alert.call_args_list]
+    if freq is None:
+        assert len(alerts) == 1 and "no new decision today" in alerts[0]
+        assert rig.state.get_daily_eval_date(rig.ticker) == "2024-01-09"
+    else:
+        assert alerts == []
