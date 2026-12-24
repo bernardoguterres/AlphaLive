@@ -444,6 +444,32 @@ def test_intraday_buy_that_was_handed_over_is_not_repeated(
     assert rig.orders_sent == 1
 
 
+@pytest.mark.parametrize("entry_fills", [False, True])
+def test_sell_decided_while_the_entry_is_open_is_not_lost(
+    sample_strategy_dict, tmp_path, entry_fills
+):
+    """A limit BUY can rest for hours. The SELL was refused because of it and
+    forgotten, and the position the BUY opened later was kept."""
+    rig = Rig(sample_strategy_dict, tmp_path, held=False)
+    entry = rig.state.create_submission_intent(rig.ticker, "BUY", 10, "limit")
+    rig.outcomes = [{"status": "blocked", "reason": "Order in flight/unresolved"}]
+    rig.tick(OPEN)
+    rig.tick(OPEN + timedelta(minutes=1))
+    rig.orders.cancel_open_entry_orders.assert_called_with("strategy exit")
+    rig.orders.close_position.assert_not_called()
+
+    if entry_fills:  # before the cancellation arrived
+        rig.state.record_position_open(rig.ticker, 10, 100.0)
+    rig.state.update_submission_intent(
+        entry["intent_id"], status="filled" if entry_fills else "cancelled"
+    )
+    rig.tick(OPEN + timedelta(minutes=3))
+    assert rig.orders.close_position.call_count == entry_fills
+    assert rig.state.get_open_positions() == {}
+    rig.tick(OPEN + timedelta(minutes=4))
+    assert rig.state.get_pending_exits() == {}
+
+
 def test_slow_check_does_not_swallow_the_next_bar(
     sample_strategy_dict, tmp_path, monkeypatch
 ):
@@ -465,6 +491,39 @@ def test_slow_check_does_not_swallow_the_next_bar(
             checked.append((now.hour, now.minute))
         clock.now += timedelta(seconds=31)
     assert checked == [(11, 0), (12, 0), (13, 0)]
+
+
+@pytest.mark.parametrize("outcome", [REFUSED, RuntimeError("connection reset")])
+def test_dry_run_leaves_no_sell_for_a_later_live_start(
+    sample_strategy_dict, tmp_path, outcome
+):
+    rig = Rig(sample_strategy_dict, tmp_path)
+    rig.orders.dry_run = True
+    rig.outcomes = [outcome]
+    rig.tick(OPEN)
+    assert rig.state.get_pending_exits() == {}
+
+
+def test_strategy_exit_during_a_stop_order_stands_if_that_order_dies(
+    sample_strategy_dict, tmp_path
+):
+    """The engine already counts as flat, so it reports its exit as a HOLD."""
+    rig = Rig(sample_strategy_dict, tmp_path)
+    rig.engines[rig.ticker].generate_signal.return_value = {
+        "signal": "HOLD",
+        "reason": "Strategy exit while already flat",
+        "confidence": 0.0,
+        "shadow_exit": True,
+        "strategy_reason": "RSI overbought",
+    }
+    stop = rig.state.create_submission_intent(rig.ticker, "CLOSE", 10, "market")
+    rig.tick(OPEN)
+    rig.tick(OPEN + timedelta(minutes=3))
+    rig.orders.close_position.assert_not_called()  # still working
+    rig.state.update_submission_intent(stop["intent_id"], status="rejected")
+    rig.tick(OPEN + timedelta(minutes=4))
+    assert rig.orders.close_position.call_args.kwargs["reason"] == "RSI overbought"
+    assert rig.state.get_open_positions() == {}
 
 
 def test_repeated_check_does_not_reuse_the_incomplete_bars(

@@ -845,9 +845,14 @@ def _schedule_check_retry(
     return retry.due
 
 
-def _remember_exit(ticker: str, reason: str, now_et: datetime, bot_state) -> None:
+def _remember_exit(
+    ticker: str, reason: str, now_et: datetime, bot_state, order_manager
+) -> None:
     """Keep a sell decision until the position is gone (see
-    _carry_out_pending_exits). Does nothing when it is gone already."""
+    _carry_out_pending_exits). Does nothing when it is gone already, nor in a
+    dry run, whose decisions must not be carried out by a later live start."""
+    if order_manager.dry_run is True:
+        return
     bot_state.set_pending_exit(
         ticker,
         reason,
@@ -865,9 +870,22 @@ def _carry_out_pending_exits(
     the order sync, so an order that is still working is left alone.
     """
     ledger = bot_state.get_open_positions()
-    working = {i["ticker"] for i in bot_state.list_open_intents() if i["side"] != "BUY"}
+    intents = bot_state.list_open_intents()
+    working = {i["ticker"] for i in intents if i["side"] != "BUY"}
+    entries = {i["intent_id"] for i in intents if i["side"] == "BUY"}
     for ticker, exit_ in bot_state.get_pending_exits().items():
         position = ledger.get(ticker)
+        if exit_.get("entry_intent"):
+            # Decided while the entry was still open.
+            if position is not None:
+                exit_["opened_at"] = position.get("opened_at")
+                bot_state.update_pending_exit(
+                    ticker, entry_intent=None, opened_at=exit_["opened_at"]
+                )
+            elif exit_["entry_intent"] in entries:
+                if ticker in order_manager_map:
+                    order_manager_map[ticker].cancel_open_entry_orders("strategy exit")
+                continue
         if position is None or position.get("opened_at") != exit_["opened_at"]:
             bot_state.clear_pending_exit(ticker)
             continue
@@ -1146,6 +1164,16 @@ def _check_signal_for_strategy(
 
         if signal_result["signal"] == "BUY":
             bot_state.clear_pending_exit(strat_cfg.ticker)  # the view has changed
+        elif signal_result.get("shadow_exit"):
+            # A stop is selling already. If that order fails, the strategy's own
+            # exit still stands.
+            _remember_exit(
+                strat_cfg.ticker,
+                signal_result["strategy_reason"],
+                now_et,
+                bot_state,
+                order_manager_map[strat_cfg.ticker],
+            )
 
         if "indicators" in signal_result:
             indicator_str = " | ".join(
@@ -1311,6 +1339,7 @@ def _check_signal_for_strategy(
                             signal_result["reason"],
                             now_et,
                             bot_state,
+                            order_manager_map[strat_cfg.ticker],
                         )
                 elif result.get("retryable_before_submission"):
                     finish_incomplete_check()
@@ -1338,7 +1367,13 @@ def _check_signal_for_strategy(
             finish_incomplete_check(repeat=not buy_attempted)
             return
         # The decision to sell stands; only carrying it out failed.
-        _remember_exit(strat_cfg.ticker, signal_result["reason"], now_et, bot_state)
+        _remember_exit(
+            strat_cfg.ticker,
+            signal_result["reason"],
+            now_et,
+            bot_state,
+            order_manager_map[strat_cfg.ticker],
+        )
 
     # Persist engine state (stateful strategies must survive restarts).
     # Reconcile engine state with ledger: an entry BUY that was blocked

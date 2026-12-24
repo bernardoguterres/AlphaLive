@@ -453,6 +453,7 @@ class SignalEngine:
                         f"allowed again. Strategy reason: {result.get('reason', '')}"
                     ),
                     "shadow_exit": True,
+                    "strategy_reason": result.get("reason", ""),
                 }
                 logger.info(result["reason"])
 

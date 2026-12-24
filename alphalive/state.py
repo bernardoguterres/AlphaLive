@@ -667,13 +667,16 @@ class BotState:
         decision stands until the position is gone, whatever happens to the
         order. A decision already on record is kept with its attempts."""
         position = self.state.get("open_positions", {}).get(ticker)
+        # Nothing is held yet, but an open BUY can still fill.
+        entry = None if position else self.get_open_intent(ticker, "BUY")
         pending = self.state.setdefault("pending_exits", {})
-        if position is None or ticker in pending:
+        if ticker in pending or not (position or entry):
             return
         pending[ticker] = {
             "reason": reason,
             "decided_at": datetime.now(ET).isoformat(),
-            "opened_at": position.get("opened_at"),
+            "opened_at": position.get("opened_at") if position else None,
+            "entry_intent": entry["intent_id"] if entry else None,
             "attempts": 0,
             "next_attempt_at": next_attempt_at,
         }
