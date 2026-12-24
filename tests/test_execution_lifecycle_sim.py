@@ -2201,3 +2201,25 @@ def test_fill_message_of_a_late_protective_close_says_why(sim, tmp_path):
     sent = om.notifier.send_trade_notification.call_args.kwargs
     assert sent["side"] == "SELL" and sent["qty"] == 100.0
     assert "Stop loss hit" in sent["reason"]
+
+
+def test_daily_loss_limits_alert_once(sim, tmp_path):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    rm.notifier = strategy_notifier = Mock()
+    rm.global_risk.notifier = global_notifier = Mock()
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    om.close_position("AAPL", "stop loss")
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=40.0)
+    om.sync_open_intents()  # realised loss: 6% of the account
+    strategy_notifier.reset_mock()
+
+    for _ in range(3):
+        assert submit(om, BUY)["status"] == "blocked"
+        assert rm.global_risk.check_global_daily_loss(100_000.0, 5.0)[0] is False
+
+    strategy_notifier.send_alert.assert_called_once()
+    assert "Daily loss limit" in strategy_notifier.send_alert.call_args[0][0]
+    global_notifier.send_alert.assert_called_once()
+    assert "GLOBAL daily loss" in global_notifier.send_alert.call_args[0][0]

@@ -173,6 +173,7 @@ class RiskManager:
             self.trading_paused_by_circuit_breaker = False
             self.trades_today = 0  # NEW: Reset trade counter
             self._trade_limit_alerted = False
+            self._daily_loss_alerted = False
             self.last_reset_date = today
             self._persist()
 
@@ -598,6 +599,7 @@ class RiskManager:
             if self.last_reset_date != today:
                 self.daily_trades = []
                 self._trade_limit_alerted = False
+                self._daily_loss_alerted = False
                 self.last_reset_date = today
                 self.trades_today = counters["trades_today"]
                 self.trading_paused_by_circuit_breaker = False
@@ -874,6 +876,13 @@ class RiskManager:
                 f"(limit: {self.risk_config.max_daily_loss_pct}%)"
             )
             logger.warning(f"[{self.strategy_name}] {reason}")
+            if not getattr(self, "_daily_loss_alerted", False):
+                self._daily_loss_alerted = True
+                if self.notifier:
+                    self.notifier.send_alert(
+                        f"🚨 Daily loss limit ({self.strategy_name})\n\n{reason}\n"
+                        f"New entries blocked until tomorrow. Exits keep running."
+                    )
             return (False, reason)
 
         # 7. Check consecutive loss circuit breaker
@@ -1161,10 +1170,12 @@ class GlobalRiskManager:
     that must pass BEFORE executing any signal across all strategies.
     """
 
-    def __init__(self, bot_state=None):
+    def __init__(self, bot_state=None, notifier=None):
         """Initialize global risk manager.
 
         Args:
+            notifier: Optional TelegramNotifier, told once when the global
+                daily loss limit stops trading.
             bot_state: Optional BotState instance. When provided, the
                 global manual-pause flag (Telegram /pause) is persisted
                 through it and restored on construction - an operator-
@@ -1172,6 +1183,7 @@ class GlobalRiskManager:
                 clearing, matching the durability the env-var and
                 dashboard kill switches already have.
         """
+        self.notifier = notifier
         # Global daily stats
         self.global_daily_stats = {
             "date": datetime.now(ET).date(),
@@ -1316,6 +1328,10 @@ class GlobalRiskManager:
             self.global_daily_stats["strategies_halted"] = True
             self.global_daily_stats["halt_reason"] = reason
             logger.critical(reason)
+            if self.notifier:
+                self.notifier.send_alert(
+                    f"🚨 {reason}\nNo new entries. Exits keep running."
+                )
             return (False, reason)
 
         logger.debug(f"Global daily P&L: ${total_pnl:.2f} ({total_pnl_pct:.2f}%)")

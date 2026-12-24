@@ -1806,13 +1806,12 @@ def main(
     signal_engine_map = {}
     risk_manager_map = {}
     order_manager_map = {}
-    global_risk = GlobalRiskManager(bot_state=bot_state)
-
     notifier = TelegramNotifier(
         bot_token=app_config.telegram.bot_token,
         chat_id=app_config.telegram.chat_id,
         enabled=app_config.telegram.enabled,
     )
+    global_risk = GlobalRiskManager(bot_state=bot_state, notifier=notifier)
 
     for strategy_config in all_strategy_configs:
         strategy_name = strategy_config.strategy.name
