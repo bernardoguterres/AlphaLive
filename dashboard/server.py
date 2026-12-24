@@ -44,6 +44,7 @@ except ImportError:
     pass
 
 from alphalive.broker.alpaca_broker import AlpacaBroker
+from alphalive.config import BrokerConfig, broker_mode_issue
 from alphalive.utils.env_bool import read_bool_env
 from alphalive.utils.fill_matching import EPS, match_fills_fifo
 from alphalive.state import ET, default_state_file_path
@@ -118,6 +119,14 @@ class _BrokerUnavailable(Exception):
     pass
 
 
+def _paper_flag() -> bool:
+    """ALPACA_PAPER for display; an unreadable value is shown as live."""
+    try:
+        return read_bool_env("ALPACA_PAPER", default=True)
+    except ValueError:
+        return False
+
+
 def _get_broker() -> AlpacaBroker:
     """Get or reconnect broker. Raises _BrokerUnavailable on failure."""
     global _broker, _broker_error
@@ -145,7 +154,23 @@ def _get_broker() -> AlpacaBroker:
         raise _BrokerUnavailable(_broker_error) from exc
 
     try:
-        broker = AlpacaBroker(api_key=api_key, secret_key=secret_key, paper=paper)
+        # Same endpoint rules as the bot, so the dashboard shows the account the
+        # bot trades and never labels a live endpoint as paper.
+        config = BrokerConfig(
+            api_key=api_key,
+            secret_key=secret_key,
+            paper=paper,
+            base_url=os.getenv("ALPACA_BASE_URL"),
+        )
+        mode_issue = broker_mode_issue(config)
+        if mode_issue:
+            raise _BrokerUnavailable(mode_issue)
+        broker = AlpacaBroker(
+            api_key=config.api_key,
+            secret_key=config.secret_key,
+            paper=config.paper,
+            base_url=config.base_url,
+        )
         broker.connect()
         _broker = broker
         _broker_error = None
@@ -517,8 +542,7 @@ def _build_payload() -> Dict[str, Any]:
         "market": market,
         "broker_connected": broker_ok,
         "broker_error": broker_err,
-        "paper_trading": os.getenv("ALPACA_PAPER", "true").lower()
-        in ("true", "1", "yes"),
+        "paper_trading": _paper_flag(),
         "server_time": datetime.now().isoformat(),
         "state_file": os.getenv("STATE_FILE", _DEFAULT_STATE_FILE),
         "railway_configured": bool(
@@ -838,8 +862,7 @@ async def api_health():
         "market": market,
         "broker_connected": broker_ok,
         "broker_error": broker_err,
-        "paper_trading": os.getenv("ALPACA_PAPER", "true").lower()
-        in ("true", "1", "yes"),
+        "paper_trading": _paper_flag(),
         "server_time": datetime.now().isoformat(),
         "state_file": os.getenv("STATE_FILE", _DEFAULT_STATE_FILE),
         "railway_configured": bool(

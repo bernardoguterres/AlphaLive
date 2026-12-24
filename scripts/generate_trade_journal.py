@@ -22,6 +22,7 @@ from typing import List, Dict, Optional
 from alpaca.trading.client import TradingClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from alphalive.utils.env_bool import read_bool_env
 from alphalive.utils.fill_matching import (
     fetch_filled_orders,
     match_fills_fifo,
@@ -51,7 +52,7 @@ class TradeJournalGenerator:
         # Initialize Alpaca client
         api_key = os.getenv("ALPACA_API_KEY")
         secret_key = os.getenv("ALPACA_SECRET_KEY")
-        paper = os.getenv("ALPACA_PAPER", "true").lower() == "true"
+        paper = read_bool_env("ALPACA_PAPER", default=True)
 
         self.client = TradingClient(api_key, secret_key, paper=paper)
         self.account = self.client.get_account()

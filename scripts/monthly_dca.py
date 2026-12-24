@@ -56,13 +56,20 @@ def run(dry_run: bool = False, force: bool = False) -> int:
     from alpaca.trading.enums import OrderSide, TimeInForce
     from alpaca.trading.requests import MarketOrderRequest
 
+    from alphalive.utils.env_bool import read_bool_env
+
     api_key = os.getenv("ALPACA_API_KEY", "")
     secret_key = os.getenv("ALPACA_SECRET_KEY", "")
     if not api_key or not secret_key:
         logger.error("ALPACA_API_KEY / ALPACA_SECRET_KEY not set")
         return 1
 
-    paper = os.getenv("ALPACA_PAPER", "true").lower() in ("true", "1", "yes")
+    # Same parser as the bot: a value it cannot read must not mean live money.
+    try:
+        paper = read_bool_env("ALPACA_PAPER", default=True)
+    except ValueError as e:
+        logger.error(str(e))
+        return 1
     amount = float(os.getenv("DCA_AMOUNT_USD", "100"))
     ticker = os.getenv("DCA_TICKER", "SPY").upper()
 

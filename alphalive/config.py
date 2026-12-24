@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Literal, List, Optional
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator, ValidationError
 from dotenv import load_dotenv
@@ -635,6 +636,28 @@ def validate_strategies(
     return errors
 
 
+def broker_mode_issue(broker: BrokerConfig) -> Optional[str]:
+    """Return why the paper/live mode contradicts the endpoint, or None.
+
+    The mode comes from ALPACA_PAPER or --live and the endpoint from
+    ALPACA_BASE_URL, so they can disagree: the bot then reports PAPER while
+    sending real orders, or LIVE while trading paper. Other hosts (the local
+    simulator) carry no mode of their own.
+    """
+    host = (urlsplit(broker.base_url or "").hostname or "").lower()
+    endpoint_is_paper = {
+        "paper-api.alpaca.markets": True,
+        "api.alpaca.markets": False,
+    }.get(host)
+    if endpoint_is_paper is None or endpoint_is_paper == broker.paper:
+        return None
+    return (
+        f"Broker mode is {'PAPER' if broker.paper else 'LIVE'} but the endpoint "
+        f"{host} is {'paper' if endpoint_is_paper else 'LIVE (real money)'}. "
+        f"Make ALPACA_PAPER, ALPACA_BASE_URL and --live agree."
+    )
+
+
 def validate_all(
     strategies: List[StrategySchema],
     app_config: AppConfig,
@@ -671,6 +694,11 @@ def validate_all(
         logger.info(f"Alpaca {mode}")
         logger.info(f"     API Key: {app_config.broker.mask_api_key()}")
         logger.info(f"     Base URL: {app_config.broker.base_url}")
+        mode_issue = broker_mode_issue(app_config.broker)
+        if mode_issue:
+            logger.error(mode_issue)
+            all_valid = False
+            errors.append(mode_issue)
     except Exception as e:
         logger.error(f"Broker configuration invalid: {e}")
         all_valid = False
