@@ -168,7 +168,8 @@
 
     <p class="status" role="status">
       <span :class="mode().tone" x-text="mode().label"></span>
-      <span :class="risk?.trading_paused ? 'warning' : ''" x-text="!risk ? 'Trading -' : risk.trading_paused ? 'Trading paused' : 'Trading enabled'"></span>
+      <span :class="risk?.trading_paused ? 'warning' : ''" x-text="!risk ? 'Trading -' : risk.trading_paused ? 'No new entries: ' + risk.halts.join(', ') : 'Trading enabled'"></span>
+      <span class="loss" x-show="health?.state_error" x-text="health?.state_error"></span>
       <span x-text="!health ? 'Market -' : health.market?.is_open ? 'Market open' : 'Market closed'"></span>
       <span :class="health && !health.broker_connected ? 'loss' : ''"
             :title="health?.broker_error ?? ''"
@@ -720,7 +721,7 @@ document.addEventListener('alpine:init', () => {
       try {
         const r = await fetch(pausing ? '/api/control/pause' : '/api/control/resume', { method: 'POST' });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        this.toast(pausing ? 'Trading paused from the dashboard' : 'Trading resumed from the dashboard', pausing ? 'loss' : 'gain');
+        this.toast(pausing ? 'Trading paused from the dashboard' : 'Dashboard pause cleared', pausing ? 'loss' : 'gain');
       } catch (e) {
         this.toast(`Kill switch failed: ${e.message}`);
       } finally {

@@ -386,8 +386,61 @@ def _trailing_stop_pct(ticker: str) -> Optional[float]:
 
 
 def _max_daily_loss_pct() -> Optional[float]:
-    strategies = _load_strategies()
-    return strategies[0].risk.max_daily_loss_pct if strategies else None
+    """The strictest limit: the first one to stop entries for every strategy."""
+    limits = [s.risk.max_daily_loss_pct for s in _load_strategies()]
+    return min(limits) if limits else None
+
+
+def _risk_summary(state: Dict[str, Any], equity: Optional[float]) -> Dict[str, Any]:
+    """Daily P&L, loss limit used, and every reason why no entry is opened."""
+    from alphalive.state import BotState
+
+    daily_pnl = _todays_daily_pnl(state)
+    limit_pct = _max_daily_loss_pct()
+    limit_dollars = used_pct = None
+    if limit_pct and equity:
+        limit_dollars = equity * (limit_pct / 100)
+        used_pct = 0.0
+        if daily_pnl < 0:
+            used_pct = min(abs(daily_pnl) / limit_dollars * 100, 100.0)
+
+    halts = []
+    try:
+        env_paused = read_bool_env("TRADING_PAUSED", default=False)
+    except ValueError:
+        env_paused = True  # the bot fails safe on a malformed value too
+    if env_paused:
+        halts.append("TRADING_PAUSED setting")
+    dash_paused = BotState(
+        os.getenv("STATE_FILE", _DEFAULT_STATE_FILE)
+    ).check_dashboard_paused()
+    if dash_paused:
+        halts.append("dashboard pause")
+    if state.get("telegram_paused"):
+        halts.append("Telegram /pause")
+    if used_pct is not None and used_pct >= 100:
+        halts.append("daily loss limit")
+    today = datetime.now(ET).date().isoformat()
+    for ticker, counters in (state.get("risk_counters") or {}).items():
+        if counters.get("circuit_breaker") and counters.get("date") == today:
+            halts.append(f"{ticker} loss streak")
+    return {
+        "daily_pnl": daily_pnl,
+        "trading_paused": bool(halts),
+        "halts": halts,
+        "trading_paused_env": env_paused,
+        "trading_paused_dashboard": dash_paused,
+        "dry_run": read_bool_env("DRY_RUN", default=False),
+        "equity": equity,
+        "daily_loss_limit_pct": limit_pct,
+        "daily_loss_limit_dollars": limit_dollars,
+        "daily_loss_used_pct": used_pct,
+    }
+
+
+def _server_time() -> str:
+    """With its offset: the browser may be in another time zone."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -477,37 +530,8 @@ def _build_payload() -> Dict[str, Any]:
 
     # ---- risk ----
     try:
-        daily_pnl = _todays_daily_pnl(state)
         equity = (out.get("account") or {}).get("equity")
-        loss_limit_pct = _max_daily_loss_pct()
-        loss_limit_dollars = loss_used_pct = None
-        if loss_limit_pct and equity:
-            loss_limit_dollars = equity * (loss_limit_pct / 100)
-            loss_used_pct = (
-                min(abs(daily_pnl) / loss_limit_dollars * 100, 100.0)
-                if daily_pnl < 0 and loss_limit_dollars > 0
-                else 0.0
-            )
-        env_paused = read_bool_env("TRADING_PAUSED", default=False)
-        # dashboard_paused has its own dedicated pause file (audit bug 2.5) -
-        # no longer read from the main state dict, which is only ever
-        # written by the bot and would otherwise show a stale value here.
-        from alphalive.state import BotState
-
-        dash_paused = BotState(
-            os.getenv("STATE_FILE", _DEFAULT_STATE_FILE)
-        ).check_dashboard_paused()
-        out["risk"] = {
-            "daily_pnl": daily_pnl,
-            "trading_paused": env_paused or dash_paused,
-            "trading_paused_env": env_paused,
-            "trading_paused_dashboard": dash_paused,
-            "dry_run": read_bool_env("DRY_RUN", default=False),
-            "equity": equity,
-            "daily_loss_limit_pct": loss_limit_pct,
-            "daily_loss_limit_dollars": loss_limit_dollars,
-            "daily_loss_used_pct": loss_used_pct,
-        }
+        out["risk"] = _risk_summary(state, equity)
     except Exception as exc:
         out["risk"] = None
         out["risk_error"] = str(exc)
@@ -797,43 +821,12 @@ def _todays_daily_pnl(state: dict) -> float:
 @app.get("/api/risk")
 async def api_risk():
     """Daily P&L, loss limit progress, paused/dry-run status."""
-    state = _read_state()
-    daily_pnl = _todays_daily_pnl(state)
-    equity = loss_limit_pct = loss_limit_dollars = loss_used_pct = None
+    equity = None
     try:
-        a = _require_broker().get_account()
-        equity = a.equity
+        equity = _require_broker().get_account().equity
     except Exception:
         pass
-    loss_limit_pct = _max_daily_loss_pct()
-    if loss_limit_pct and equity:
-        loss_limit_dollars = equity * (loss_limit_pct / 100)
-        loss_used_pct = (
-            min(abs(daily_pnl) / loss_limit_dollars * 100, 100.0)
-            if daily_pnl < 0 and loss_limit_dollars > 0
-            else 0.0
-        )
-    env_paused = read_bool_env("TRADING_PAUSED", default=False)
-    # dashboard_paused has its own dedicated pause file (audit bug 2.5) - same
-    # source _build_payload()'s WS risk block reads; this REST endpoint
-    # previously only checked the env var and ignored it entirely, so a
-    # dashboard-kill-switch pause was invisible to any client polling here.
-    from alphalive.state import BotState
-
-    dash_paused = BotState(
-        os.getenv("STATE_FILE", _DEFAULT_STATE_FILE)
-    ).check_dashboard_paused()
-    return {
-        "daily_pnl": daily_pnl,
-        "trading_paused": env_paused or dash_paused,
-        "trading_paused_env": env_paused,
-        "trading_paused_dashboard": dash_paused,
-        "dry_run": read_bool_env("DRY_RUN", default=False),
-        "equity": equity,
-        "daily_loss_limit_pct": loss_limit_pct,
-        "daily_loss_limit_dollars": loss_limit_dollars,
-        "daily_loss_used_pct": loss_used_pct,
-    }
+    return _risk_summary(_read_state(), equity)
 
 
 @app.get("/api/health")
