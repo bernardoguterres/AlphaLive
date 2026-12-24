@@ -2879,6 +2879,49 @@ def test_failed_order_lookup_is_no_position_drift(
     assert state.get_open_positions() == {} and state.list_open_intents() == []
 
 
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_failed_lookup_of_a_strategy_order_is_no_drift_either(
+    sim, tmp_path, monkeypatch, side
+):
+    monkeypatch.setenv("TRADING_PAUSED", "false")
+    if side == "SELL":
+        om, rm, state, _ = _held(sim, tmp_path)
+        submit(om, SELL)
+    else:
+        om, rm, state = build(sim, tmp_path / "s.json")
+        submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    lookup = om.broker.get_order_by_client_id
+    monkeypatch.setattr(
+        om.broker, "get_order_by_client_id", Mock(side_effect=RuntimeError("503"))
+    )
+    app_config = Mock(trading_paused=False)
+    args = (om.broker, {"AAPL": om}, app_config, Mock(), state)
+    main._run_position_reconciliation(*args)
+    assert app_config.trading_paused is False
+    monkeypatch.setattr(om.broker, "get_order_by_client_id", lookup)
+    main._run_position_reconciliation(*args)
+    assert app_config.trading_paused is False
+    assert ledger_qty(state) == (0 if side == "SELL" else 100)
+
+
+def test_drift_beside_an_order_that_could_be_looked_up_still_halts(
+    sim, tmp_path, monkeypatch
+):
+    """The broker answers that it does not know the order, so the order does not
+    explain why the position is gone."""
+    om, rm, state, _ = _held(sim, tmp_path)
+    monkeypatch.setenv("TRADING_PAUSED", "false")
+    lost = state.create_submission_intent("AAPL", "SELL", 100, "market")
+    state.update_submission_intent(lost["intent_id"], status="uncertain")
+    sim.state.positions.clear()
+    app_config = Mock(trading_paused=False)
+    main._run_position_reconciliation(
+        om.broker, {"AAPL": om}, app_config, Mock(), state
+    )
+    assert app_config.trading_paused is True
+
+
 def _telegram(om, rm):
     return TelegramCommandListener(
         "t",
