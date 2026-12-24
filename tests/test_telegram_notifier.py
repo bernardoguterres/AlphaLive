@@ -496,18 +496,23 @@ def _telegram_html_api(delivered):
 def test_message_telegram_cannot_parse_is_sent_as_plain_text():
     """BUY reasons such as "RSI 28.10 < 30" were refused and lost, and three
     in a row switched every later alert off for 10 minutes."""
-    delivered = []
-    notifier = TelegramNotifier(bot_token="t", chat_id="1")
-    with (
-        patch("httpx.post", side_effect=_telegram_html_api(delivered)),
-        patch("time.sleep") as sleep,
-    ):
+    delivered, attempts = [], []
+    api = _telegram_html_api(delivered)
+
+    def post(url, json, timeout):
+        if "parse-test" not in url:  # a notifier another test left behind
+            return Mock(status_code=200, text='{"ok": true}')
+        attempts.append(json["text"])
+        return api(url, json, timeout)
+
+    notifier = TelegramNotifier(bot_token="parse-test", chat_id="1")
+    with patch("httpx.post", side_effect=post), patch("time.sleep"):
         for _ in range(3):
             notifier.send_trade_notification("AAPL", "BUY", 1, 100.0, "RSI 28.10 < 30")
         notifier.send_alert("position drift")
         notifier._queue.join()
-        sleep.assert_not_called()
     assert len(delivered) == 4
+    assert len(attempts) == 7  # a refused message is sent once more, not retried
     assert "RSI 28.10 < 30" in delivered[0]
     assert "<b>" not in delivered[0]  # no raw tags in the plain text
     assert "<b>" in delivered[3]  # messages that parse keep their formatting
