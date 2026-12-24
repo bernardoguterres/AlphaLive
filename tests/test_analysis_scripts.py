@@ -91,3 +91,50 @@ def test_log_analysis_reads_the_lines_the_bot_writes(sim, tmp_path):  # noqa: F8
     assert {t["side"] for t in found["trades"]} == {"BUY"}
     assert sum(t["qty"] for t in found["trades"]) == pytest.approx(ordered)
     assert ["COST SAFETY LIMIT" in e["line"] for e in found["errors"]] == [True]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        "rsi_simple_SPY_15Min",
+        "trend_adaptive_SPY_1Hour",
+        "ma_crossover_AAPL",
+        "greenblatt_weekly_AAPL",
+    ],
+)
+def test_signal_monitor_shows_the_engine_decision(config, monkeypatch, capsys):
+    monitor = _script("live_signal_monitor")
+    path = f"configs/production/{config}.json"
+    strategy = load_strategy(str(ROOT / path))
+    close = pd.Series([100 + (i % 17) - i * 0.05 for i in range(300)])
+    bars = pd.DataFrame(
+        {
+            "open": close,
+            "high": close + 1,
+            "low": close - 1,
+            "close": close,
+            "volume": 1e6,
+        }
+    )
+    bars.index = pd.date_range("2024-01-01", periods=300, freq="D", tz="UTC")
+    asked = []
+
+    class Bars:
+        def __init__(self, *_):
+            pass
+
+        def get_latest_bars(self, ticker, timeframe, lookback_bars):
+            asked.append((ticker, timeframe))
+            return bars.copy()
+
+    monkeypatch.setattr(monitor, "MarketDataFetcher", Bars)
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
+    monkeypatch.setattr("sys.argv", ["monitor", "--config", path])
+    monitor.main()
+
+    expected = SignalEngine(strategy).generate_signal(bars.copy())
+    out = capsys.readouterr().out
+    assert f"Signal: {expected['signal']} " in out
+    assert expected["reason"] in out
+    assert set(asked) == {(strategy.ticker, strategy.timeframe)}
