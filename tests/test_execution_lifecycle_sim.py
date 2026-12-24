@@ -523,6 +523,21 @@ def test_unrecoverable_ambiguity_quarantines_then_abandons_after_grace(
     assert ledger_qty(state) == 0.0
 
 
+def test_time_an_order_has_been_missing_survives_a_restart(sim, tmp_path, monkeypatch):
+    """Started anew each time, the grace period would never end and the ticker
+    would stay locked."""
+    monkeypatch.setenv("ALPHALIVE_UNKNOWN_ORDER_GRACE_SECONDS", "900")
+    om, rm, state = build(sim, tmp_path / "s.json")
+    lost = state.create_submission_intent("AAPL", "BUY", 5, "market")
+    state.update_submission_intent(lost["intent_id"], status="submitting")
+    om.sync_open_intents()
+    since = state.get_submission_intent(lost["intent_id"])["not_found_since"]
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.sync_open_intents()
+    kept = state.get_submission_intent(lost["intent_id"])
+    assert (kept["status"], kept["not_found_since"]) == ("uncertain", since)
+
+
 @pytest.mark.parametrize("filled,keep_broker_id", [(0, True), (40, True), (40, False)])
 def test_missing_confirmed_close_cannot_be_replaced_after_grace(
     sim, tmp_path, monkeypatch, filled, keep_broker_id
