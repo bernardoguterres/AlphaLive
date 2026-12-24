@@ -315,7 +315,7 @@ Real AlphaLab exports loaded through AlphaLive's loader on the SPY/MSFT fixtures
 
 S9b (Low-Med, found while fixing S8): MD&A is still not labelled in 144/306 cached filings. 128 have no item headings the parser recognises (kept whole as `full_text`); in 16 the MD&A sits inside a neighbouring item. No text is lost; sentiment just can't prefer MD&A chunks there.
 
-S9c (Medium, seen 24 Nov after the ch8 re-ingest): sentiment's `_pick_chunks` takes the earliest chunks of the preferred section, which for JPM's MD&A is the procedural opening ("should be read in conjunction with..."), scored +0.22 as "no substantive information".
+~~S9c~~ FIXED (Rechecked 24 Dec: AlphaSignal `9c936d1` ranks such reading notes last; tested.) (Medium, seen 24 Nov after the ch8 re-ingest): sentiment's `_pick_chunks` takes the earliest chunks of the preferred section, which for JPM's MD&A is the procedural opening ("should be read in conjunction with..."), scored +0.22 as "no substantive information".
 S9d (Medium, same run): a news item about Hyperliquid was attributed to JPM (scored −0.68), the known headline-mention proxy limit.
 
 | ID | Severity | Bug | Where |
