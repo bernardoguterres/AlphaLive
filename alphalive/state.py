@@ -677,6 +677,7 @@ class BotState:
         ledger = self.state.setdefault("open_positions", {})
         prior = ledger.get(ticker) or {}
         ledger[ticker] = {
+            **prior,
             "qty": qty,
             "entry_price": entry_price,
             # Preserved when re-recording an existing position (startup
@@ -812,13 +813,16 @@ class BotState:
         round_trip_pnl = None
         opened_from_flat = False
         now_iso = datetime.now(ET).isoformat()
+        # After a crash the fill can be booked days later. The exits of those
+        # days still count, and so does the time held.
+        decided = intent.get("created_at") or now_iso
 
         if side == "BUY":
             if entry is None:
                 entry = {
                     "qty": 0.0,
                     "entry_price": 0.0,
-                    "opened_at": now_iso,
+                    "opened_at": decided,
                     "realized_pnl": 0.0,
                 }
             old_qty = _dec(entry.get("qty"))
@@ -881,7 +885,7 @@ class BotState:
             self.state.setdefault("position_highs", {}).pop(ticker, None)
             self._end_entry_timestamp(ticker)
         if side == "BUY":
-            entry_timestamps.setdefault(ticker, now_iso)
+            entry_timestamps.setdefault(ticker, decided)
 
         if isinstance(loss_limit, int):
             risk_counters = self.state.setdefault("risk_counters", {})
@@ -1096,10 +1100,12 @@ class BotState:
 
     @_synchronized
     def set_held_since(self, ticker: str, when: str) -> None:
-        """The strategy sold and bought again while the position was kept."""
+        """The strategy sold and bought again while the position was kept: its
+        time held starts again."""
         position = self.state.get("open_positions", {}).get(ticker)
         if position is not None:
             position["held_since"] = when
+            self.state.setdefault("entry_timestamps", {})[ticker] = when
 
     def set_dashboard_pause(self, paused: bool):
         """Set the dashboard kill switch.

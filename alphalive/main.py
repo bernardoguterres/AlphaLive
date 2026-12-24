@@ -762,7 +762,9 @@ def _judge_missed_bars(
                 logger.error(f"{ticker}: bar of {bar} left out: {result['reason']}")
             elif result["signal"] == "BUY" and exit_:
                 exit_ = None
-                bot_state.set_held_since(ticker, (bar + length).isoformat())
+                # A weekly bar is acted on in the week after it.
+                wait = timedelta(days=7) if strat_cfg.timeframe == "1Week" else length
+                bot_state.set_held_since(ticker, (bar + wait).isoformat())
             elif result["signal"] == "SELL" and position and bar + length > opened_at:
                 exit_ = {
                     **result,
@@ -1367,8 +1369,7 @@ def _check_signal_for_strategy(
                     signal_result, decided = missed, True
                 elif missed and signal_result["signal"] == "BUY":
                     # Sold and bought again: the position is already there.
-                    end = df.index[-1] + BAR_LENGTH[strat_cfg.timeframe]
-                    bot_state.set_held_since(strat_cfg.ticker, end.isoformat())
+                    bot_state.set_held_since(strat_cfg.ticker, now_et.isoformat())
                     signal_result = {
                         **signal_result,
                         "signal": "HOLD",

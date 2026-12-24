@@ -218,6 +218,76 @@ def test_new_entry_among_missed_bars_restarts_the_holding_limit(
     assert position["held_since"].startswith("2024-01-12")
 
 
+def test_purchase_booked_after_an_outage_dates_from_its_decision(tmp_path):
+    """The bot died before it saw the fill of its BUY. Dated on the day it came
+    back, the position seemed newer than the exits missed meanwhile, and the
+    strategy's sell was ignored."""
+    state = BotState(str(tmp_path / "state.json"))
+    intent = state.create_submission_intent("AAPL", "BUY", 10, "market")
+    intent = state.state["submission_intents"][intent["intent_id"]]
+    intent["created_at"] = "2024-01-02T09:35:04-05:00"
+    state.apply_intent_fill_progress(intent["intent_id"], 10, 100.0)
+    position = state.get_open_positions()["AAPL"]
+    assert position["opened_at"] == "2024-01-02T09:35:04-05:00"
+    # A minimum hold counts from there too.
+    assert state.is_min_hold_met("AAPL", 52) is True
+
+    # An add-on does not make the position younger or older.
+    more = state.create_submission_intent("AAPL", "BUY", 5, "market")
+    state.apply_intent_fill_progress(more["intent_id"], 5, 110.0)
+    assert state.get_open_positions()["AAPL"]["opened_at"] == position["opened_at"]
+
+
+def test_split_does_not_forget_that_the_strategy_bought_again(tmp_path):
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    state.set_held_since("AAPL", "2024-01-12T00:00:00-05:00")
+    state.record_position_open("AAPL", 40, 25.0)  # 4-for-1
+    position = state.get_open_positions()["AAPL"]
+    assert (position["qty"], position["entry_price"]) == (40, 25.0)
+    assert position["held_since"] == "2024-01-12T00:00:00-05:00"
+
+
+@pytest.mark.parametrize("missed", [False, True])
+def test_minimum_hold_counts_from_the_new_entry(tmp_path, missed):
+    """Sold and bought again while the bot was off. On time, the 52 weeks would
+    have started with the second purchase."""
+    weeks = pd.date_range("2021-01-01", "2024-04-12", freq="W-FRI", tz=ET)
+    close = pd.Series(100.0, index=weeks)
+    bars = pd.DataFrame(
+        {"open": close, "high": close, "low": close, "close": close, "volume": 1e6}
+    )
+    config = _config("greenblatt_weekly", {}, "1Week", bear_market_filter=False)
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    old = "2023-01-03T09:35:00-05:00"
+    state.state["open_positions"]["AAPL"]["opened_at"] = old
+    state.state["entry_timestamps"]["AAPL"] = old
+    state.set_judged_bar("AAPL", "greenblatt_weekly/1Week", str(weeks[-6]))
+    plan = {weeks[-5]: "SELL", weeks[-3 if missed else -1]: "BUY"}
+
+    def generate(window, **_):
+        signal = plan.get(window.index[-1], "HOLD")
+        return {"signal": signal, "reason": "x", "confidence": 1.0}
+
+    market_data = Mock()
+    market_data.get_latest_bars.return_value = bars
+    engine = SignalEngine(config)
+    engine.sync_position(True, entry_price=100.0)
+    exit_ = main_module._judge_missed_bars(
+        config, market_data, bars, engine, generate, state, Mock()
+    )
+    if not missed:
+        assert exit_["signal"] == "SELL"
+        return
+    assert exit_ is None
+    # The bar of Friday 29 March is acted on in the week of 5 April.
+    assert state.state["entry_timestamps"]["AAPL"].startswith("2024-04-05")
+    monday = pd.Timestamp("2025-03-24 09:35", tz=ET)
+    assert state.is_min_hold_met("AAPL", 52, as_of=monday) is False
+    assert state.is_min_hold_met("AAPL", 52, as_of=monday + timedelta(days=7)) is True
+
+
 def test_missed_entry_does_not_hide_the_newest_one(sample_strategy_dict, tmp_path):
     """A strategy that keeps its own state was "long" after the missed BUY."""
     bot = Days(sample_strategy_dict, tmp_path, held=False)
