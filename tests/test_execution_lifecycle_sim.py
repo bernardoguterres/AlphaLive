@@ -2391,3 +2391,25 @@ def test_stop_loss_finds_a_sell_whose_answer_was_lost(
     om.sync_open_intents()
     _exit_check(om, rm, state, market_data)
     assert [o["qty"] for o in _sells(sim)] == [100.0, 100.0 - filled]
+
+
+@pytest.mark.parametrize("missing", ["current_price", "unrealized_plpc", "cost_basis"])
+def test_holding_with_absent_fields_does_not_disable_other_stops(
+    sim, tmp_path, monkeypatch, missing
+):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    sim.state.positions["ZZZZ"] = {"qty": 5.0, "avg": 10.0}
+    real = sim.state.position_json
+
+    def answer(symbol):
+        fields = dict(real(symbol))
+        if symbol == "ZZZZ":
+            fields["exchange"] = "NEWEX"
+            fields.pop(missing, None)
+            if missing == "cost_basis":
+                fields["avg_entry_price"] = None
+        return fields
+
+    monkeypatch.setattr(sim.state, "position_json", answer)
+    _exit_check(om, rm, state, market_data)
+    assert [o["symbol"] for o in _sells(sim)] == ["AAPL"]
