@@ -72,7 +72,11 @@ class Rig:
     def tick(self, now):
         """The part of a main loop iteration that decides and sells."""
         main_module._carry_out_pending_exits(
-            {self.ticker: self.orders}, self.state, self.notifier, now
+            {self.ticker: self.orders},
+            self.state,
+            self.notifier,
+            now,
+            self.last_checks,
         )
         main_module._check_signal_for_strategy(
             self.config,
@@ -461,7 +465,9 @@ def test_sell_decided_while_the_entry_is_open_is_not_lost(
     if entry_fills:  # before the cancellation arrived
         rig.state.record_position_open(rig.ticker, 10, 100.0)
     rig.state.update_submission_intent(
-        entry["intent_id"], status="filled" if entry_fills else "cancelled"
+        entry["intent_id"],
+        status="filled" if entry_fills else "cancelled",
+        filled_qty_applied=10.0 if entry_fills else 0.0,
     )
     rig.tick(OPEN + timedelta(minutes=3))
     assert rig.orders.close_position.call_count == entry_fills
@@ -560,3 +566,88 @@ def test_entry_after_a_stored_sell_completed_is_allowed(sample_strategy_dict, tm
     rig.outcomes = [SOLD, {"status": "success", "order_status": "submitted"}]
     rig.morning()
     rig.orders.execute_signal.assert_called_once()
+
+
+@pytest.mark.parametrize("timeframe, minutes", [("1Hour", 60), ("15Min", 15)])
+def test_each_bar_is_checked_once_whenever_the_loop_starts(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, minutes
+):
+    """The bar was recorded from the start of the loop pass, but whether it was
+    due was read from the clock a moment later. A pass that started just before
+    a boundary checked the next bar twice, and could buy back right after a
+    stop-loss."""
+    for offset in range(0, 31, 3):
+        path = tmp_path / f"{offset}"
+        path.mkdir()
+        rig = Rig(dict(sample_strategy_dict), path, signal="HOLD", timeframe=timeframe)
+        start = OPEN.replace(hour=10, minute=59, second=0) + timedelta(seconds=offset)
+        clock = Clock(monkeypatch, start)
+        checked = []
+        while clock.now < OPEN.replace(hour=14, minute=5):
+            before, now = rig.checks, clock.now
+            clock.now += timedelta(seconds=2)  # sync, exits, other strategies
+            rig.tick(now)
+            if rig.checks != before:
+                checked.append((now.hour * 60 + now.minute) // minutes)
+            clock.now += timedelta(seconds=29)
+        assert checked == list(range(660 // minutes, 840 // minutes + 1)), offset
+
+
+def test_a_bar_missed_by_a_slow_pass_is_checked_afterwards(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe="1Hour")
+    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=59, second=50))
+    checked = []
+    for wait in (70, 31, 31, 31):  # the first pass waits for a slow broker
+        before, now = rig.checks, clock.now
+        rig.tick(now)
+        if rig.checks != before:
+            checked.append(f"{now:%H:%M}")
+        clock.now += timedelta(seconds=wait)
+    assert checked == ["12:01"]
+
+
+def test_repeated_check_does_not_buy_back_after_a_stop_with_a_sell_waiting(
+    sample_strategy_dict, tmp_path
+):
+    """A stored sell was waiting for its next attempt when the check failed.
+    The stop-loss sold the position before the check was repeated."""
+    rig = Rig(sample_strategy_dict, tmp_path, signal="BUY")
+    rig.state.set_pending_exit(
+        rig.ticker, "yesterday's exit", (OPEN + timedelta(minutes=15)).isoformat()
+    )
+    bars = rig.market_data.get_latest_bars.return_value
+    rig.market_data.get_latest_bars.side_effect = [RuntimeError("timeout"), bars]
+    rig.tick(OPEN)
+    rig.state.record_position_close(rig.ticker)  # stop-loss
+    rig.morning()
+    assert rig.checks == 2
+    rig.orders.execute_signal.assert_not_called()
+
+
+def test_sell_decided_for_an_entry_does_not_sell_shares_from_elsewhere(
+    sample_strategy_dict, tmp_path
+):
+    """The entry order never filled. Shares that were bought by hand meanwhile
+    are not what the strategy decided to sell."""
+    rig = Rig(sample_strategy_dict, tmp_path, held=False)
+    entry = rig.state.create_submission_intent(rig.ticker, "BUY", 10, "limit")
+    rig.outcomes = [{"status": "blocked", "reason": "Order in flight/unresolved"}]
+    rig.tick(OPEN)
+    rig.state.update_submission_intent(entry["intent_id"], status="expired")
+    rig.state.record_position_open(rig.ticker, 500, 80.0)
+    rig.morning()
+    rig.orders.close_position.assert_not_called()
+    assert rig.state.get_open_positions()[rig.ticker]["qty"] == 500
+    assert rig.state.get_pending_exits() == {}
+
+
+def test_dry_run_buy_leaves_a_waiting_sell_alone(sample_strategy_dict, tmp_path):
+    rig = Rig(sample_strategy_dict, tmp_path, signal="BUY")
+    rig.orders.dry_run = True
+    due = (OPEN + timedelta(hours=5)).isoformat()
+    rig.state.set_pending_exit(rig.ticker, "yesterday's exit", due)
+    rig.outcomes = [{"status": "success", "order_status": "dry_run"}]
+    rig.tick(OPEN)
+    assert rig.ticker in rig.state.get_pending_exits()

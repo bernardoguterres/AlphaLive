@@ -232,7 +232,12 @@ def _send_eod_summary(
     notifier.send_daily_summary(summary)
 
 
-def should_run_signal_check(timeframe: str, last_check_time: float) -> bool:
+def should_run_signal_check(
+    timeframe: str,
+    last_check_time: float,
+    now: Optional[datetime] = None,
+    previous: Optional[datetime] = None,
+) -> bool:
     """
     Determine if a signal check should run based on timeframe and last check time.
 
@@ -245,6 +250,10 @@ def should_run_signal_check(timeframe: str, last_check_time: float) -> bool:
     Args:
         timeframe: Strategy timeframe ("1Day", "1Hour", "15Min")
         last_check_time: Unix timestamp of last signal check
+        now: Time of this pass of the main loop. check_finished() records the
+            bar from the same time; with a clock read here instead, a pass that
+            starts just before a boundary checks the next bar twice.
+        previous: Time of the pass before it, if there was one today
 
     Returns:
         True if signal check should run now
@@ -253,14 +262,24 @@ def should_run_signal_check(timeframe: str, last_check_time: float) -> bool:
         return False  # Use morning_check_done flag instead
 
     interval_minutes = TIMEFRAME_CHECK_INTERVALS[timeframe]
-    now = datetime.now(ET)
+    if now is None:
+        now, checked_at = datetime.now(ET), time.time()
+    else:
+        checked_at = now.timestamp()
+
+    # A slow pass can take longer than the first minute of a bar. That bar is
+    # due as soon as the loop gets here.
+    if previous is not None:
+        seconds = interval_minutes * 60
+        if now.timestamp() // seconds > previous.timestamp() // seconds:
+            return True
 
     # Check if we're at a bar boundary (9:30, 9:45, 10:00 for 15Min)
     if now.minute % interval_minutes != 0:
         return False
 
     # Check if enough time has passed since last check
-    time_since_last = time.time() - last_check_time
+    time_since_last = checked_at - last_check_time
     return time_since_last >= (interval_minutes * 60 - 35)  # -35s for timing slop
 
 
@@ -835,9 +854,7 @@ def _schedule_check_retry(
     if key not in last_signal_check_map:
         last_signal_check_map[key] = _CheckRetry(
             first_failure=now_et,
-            # With a sell already decided the strategy counts as flat.
-            was_held=_is_held(strat_cfg.ticker, bot_state)
-            and bot_state.has_pending_exit(strat_cfg.ticker) is not True,
+            was_held=_is_held(strat_cfg.ticker, bot_state),
         )
     retry = last_signal_check_map[key]
     retry.due = None
@@ -865,7 +882,11 @@ def _remember_exit(
 
 
 def _carry_out_pending_exits(
-    order_manager_map: dict, bot_state, notifier, now_et: datetime
+    order_manager_map: dict,
+    bot_state,
+    notifier,
+    now_et: datetime,
+    last_signal_check_map: dict,
 ) -> None:
     """Repeat sells that the strategy decided on but that did not go through.
 
@@ -877,11 +898,17 @@ def _carry_out_pending_exits(
     intents = bot_state.list_open_intents()
     working = {i["ticker"] for i in intents if i["side"] != "BUY"}
     entries = {i["intent_id"] for i in intents if i["side"] == "BUY"}
+    entered = {
+        i["intent_id"]
+        for i in bot_state.list_all_intents()
+        if i["side"] == "BUY" and i.get("filled_qty_applied", 0) > 0
+    }
     for ticker, exit_ in bot_state.get_pending_exits().items():
         position = ledger.get(ticker)
         if exit_.get("entry_intent"):
-            # Decided while the entry was still open.
-            if position is not None:
+            # Decided while the entry was still open. Shares that did not come
+            # from that entry (bought by hand) are not the strategy's to sell.
+            if position is not None and exit_["entry_intent"] in entered:
                 exit_["opened_at"] = position.get("opened_at")
                 bot_state.update_pending_exit(
                     ticker, entry_intent=None, opened_at=exit_["opened_at"]
@@ -928,6 +955,11 @@ def _carry_out_pending_exits(
             continue
         if result["status"] == "success":
             bot_state.clear_pending_exit(ticker)
+            # A check that is still to be repeated may enter again: the strategy
+            # itself sold this position, not a stop-loss.
+            retry = last_signal_check_map.get(("retry", ticker))
+            if retry is not None:
+                retry.was_held = False
 
 
 def _check_signal_for_strategy(
@@ -976,9 +1008,14 @@ def _check_signal_for_strategy(
                 morning_checks_done.add(strat_cfg.ticker)
                 return
     else:
+        pass_key = ("pass", strat_cfg.ticker)
+        previous_pass = last_signal_check_map.get(pass_key)
+        last_signal_check_map[pass_key] = now_et
         if should_run_signal_check(
             strat_cfg.timeframe,
             last_signal_check_map.get(strat_cfg.ticker, 0),
+            now_et,
+            previous_pass,
         ):
             if retry and now_et - retry.first_failure >= timedelta(minutes=1):
                 # A new bar, with its own attempts.
@@ -1167,7 +1204,8 @@ def _check_signal_for_strategy(
             logger.info(signal_result["reason"])
 
         if signal_result["signal"] == "BUY":
-            bot_state.clear_pending_exit(strat_cfg.ticker)  # the view has changed
+            if order_manager_map[strat_cfg.ticker].dry_run is not True:
+                bot_state.clear_pending_exit(strat_cfg.ticker)  # the view has changed
         elif signal_result.get("shadow_exit"):
             # A stop is selling already. If that order fails, the strategy's own
             # exit still stands.
@@ -2315,7 +2353,11 @@ def main(
             if not app_config.dry_run:
                 try:
                     _carry_out_pending_exits(
-                        order_manager_map, bot_state, notifier, now_et
+                        order_manager_map,
+                        bot_state,
+                        notifier,
+                        now_et,
+                        last_signal_check_map,
                     )
                 except Exception as e:
                     logger.error(f"Repeating open sells failed: {e}", exc_info=True)
