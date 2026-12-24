@@ -103,7 +103,9 @@ def zero_strategy_setup():
     listener = TelegramCommandListener(
         bot_token="t",
         chat_id="1",
-        order_manager=Mock(has_open_entry_order=Mock(return_value=False)),
+        order_manager=Mock(
+            has_open_entry_order=Mock(return_value=False), state=None
+        ),
         risk_manager=_risk_manager(),
         broker=broker,
         notifier=notifier,
