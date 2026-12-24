@@ -478,9 +478,14 @@ class BotState:
             temp_file = f"{self.state_file}.tmp"
             with open(temp_file, "w") as f:
                 json.dump(self.state, f, indent=2)
+                # A power cut must not bring back an empty or older file: an
+                # order that was sent would be unknown.
+                f.flush()
+                os.fsync(f.fileno())
 
             # Rename to actual file (atomic on POSIX)
             os.replace(temp_file, self.state_file)
+            self._flush_folder()
 
             logger.debug(f"State saved to {self.state_file}")
         except Exception as e:
@@ -496,6 +501,19 @@ class BotState:
             logger.debug(f"Failed to refresh state backup: {e}")
 
         return True
+
+    def _flush_folder(self) -> None:
+        """Make the rename itself last. Not every file system can do this."""
+        try:
+            fd = os.open(os.path.dirname(os.path.abspath(self.state_file)), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError as e:
+            logger.debug(f"State folder not flushed: {e}")
+        finally:
+            os.close(fd)
 
     @_synchronized
     def already_ran_morning_check(self, today: str) -> bool:

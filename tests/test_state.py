@@ -6,6 +6,7 @@ Tests for alphalive/state.py - state persistence across Railway restarts.
 
 import os
 import json
+import stat
 import tempfile
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -545,3 +546,59 @@ def test_daily_pnl_is_keyed_by_trading_date(tmp_path):
     s.roll_daily_pnl("2023-12-18")  # next trading day
     assert s.state["daily_pnl"] == 0.0
     assert state_mod.BotState(state_file=path).state["daily_pnl_date"] == "2023-12-18"
+
+
+def _is_folder(fd):
+    return stat.S_ISDIR(os.fstat(fd).st_mode)
+
+
+def test_state_is_on_disk_before_it_replaces_the_old_one(tmp_path, monkeypatch):
+    """An order is sent once its record is saved. After a power cut a file that
+    was only in memory comes back empty or old, and the order is forgotten."""
+    path = str(tmp_path / "state.json")
+    state = BotState(path)
+    steps = []
+    fsync, replace = os.fsync, os.replace
+
+    def note_fsync(fd):
+        steps.append("flush folder" if _is_folder(fd) else "flush file")
+        fsync(fd)
+
+    def note_replace(source, target):
+        steps.append(f"replace {os.path.basename(target)}")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "fsync", note_fsync)
+    monkeypatch.setattr(os, "replace", note_replace)
+    assert state.save() is True
+    assert steps[:3] == ["flush file", "replace state.json", "flush folder"]
+
+
+def test_state_that_cannot_reach_the_disk_is_not_saved(tmp_path, monkeypatch):
+    path = str(tmp_path / "state.json")
+    state = BotState(path)
+    state.record_position_open("AAPL", 10, 100.0)
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    state.state["open_positions"]["AAPL"]["qty"] = 99
+    assert state.save() is False
+    monkeypatch.undo()
+    assert BotState(path).get_open_positions()["AAPL"]["qty"] == 10
+
+
+def test_folder_that_cannot_be_flushed_is_no_failure(tmp_path, monkeypatch):
+    """Some network drives refuse this for folders; the file itself is safe."""
+    path = str(tmp_path / "state.json")
+    state = BotState(path)
+    fsync = os.fsync
+
+    def files_only(fd):
+        if _is_folder(fd):
+            raise OSError(22, "Invalid argument")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", files_only)
+    assert state.save() is True
