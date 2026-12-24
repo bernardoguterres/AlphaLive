@@ -3,7 +3,7 @@
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
 - **Status:** running (cut off by the usage limit from 04:45 to 05:42 UTC)
-- **Next:** section G: multi-day runs of the three real applications on one virtual clock (AlphaLab export, AlphaLive process on the simulator, AlphaSignal with a stubbed model), clean first, then with crashes and outages; compare every trade with AlphaLab's backtest. Then H (every screen in a browser), I, and the independent review of `10c801e` and later.
+- **Next:** section G: check `world.py` runs 6 (crash, with AlphaSignal) and 7 (outage, with AlphaSignal, fail policy closed). Handle the sixth independent review (`10c801e` to `27c5b6b`). Then full suites and `verify_ecosystem.py`, then H: every AlphaLab screen in a browser against the API and hand calculations.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -96,6 +96,11 @@ AlphaLive, after the third review and section B:
 64. **AlphaSignal missed every filing published after it was started** (high). The SEC library fixes its end date when it is imported. A server that ran for weeks reported "completed" and never saw a new 10-Q. Skipped filings are now reported too. `1141cb1`.
 65. **News dated in the future** (medium) counted as today's news on a later day. `b7d7f53`.
 66. **Citations** (low). Only `[Source 1]` was understood. `[Source 1, 3]`, `[Sources 1 and 2]` or `(source 2)` kept the model's numbers while the list was numbered anew, so they led to another document. `ac9998a`.
+67. **Nothing showed that the bot had stopped** (medium). With the process gone or its loop stuck, every stop-loss is off, yet the dashboard looked the same and the health endpoint always said `"status": "ok"`. The loop now leaves a sign of life on every pass; the dashboard shows "Bot not running?" after 10 minutes in market hours (45 otherwise) and the health endpoint says `stalled`. The page's "Morning check" was never filled in either. Tests: `test_a_bot_that_stopped_is_shown`, `test_every_pass_leaves_a_sign_of_life`. `7ada5b3`.
+68. **Any website could clear the kill switch** (medium). The browser sends the saved dashboard password along by itself, so a page open in another tab could press "Resume trading" and read the account feed. Tests: `test_dashboard_ws_auth.py`. `1ebc5a1`.
+69. **Daily summary** (low). A day whose only trade was a stop-loss said "Trades: 0", the win rate covered all days since the last restart, a restart forgot the trades of the day and sent the summary again, and a holiday showed "Start Equity: $0.00". Test: `test_daily_summary_counts_stops_and_survives_a_restart`. `27c5b6b`, `7ada5b3`.
+70. **Example settings** (medium). `.env.example` put the bot's memory of positions and orders into `/tmp`, which is emptied at a reboot, and sent a comment as the AlphaSignal key. AlphaLab's documented command for loading its file stopped halfway. AlphaLab's images could contain a local `.env`. Test: `test_example_env_file_loads_as_intended`. AlphaLive `1aa0519`, AlphaLab `883f2eb`.
+71. **axios** in AlphaLab's frontend updated for a published advisory. `9707570`.
 
 **Mistake made tonight and undone:** a test of the AlphaLab API overwrote your notification settings (`alphalab/backend/configs/app_settings.json`), and the file went out with `e0815b5`. `5fd9472` restores it exactly. No secret was involved.
 
@@ -123,6 +128,13 @@ AlphaLive, after the third review and section B:
 - AlphaLab API: 4,300 random and malformed requests over 10 endpoints, no server error and no NaN or infinity in an answer.
 - Fifth independent review (orders, exits, Telegram): 233 crash runs, 359 simulated days, 163 runs with parallel threads and 270 `/close_all` combinations without an oversell, a double buy or a deadlock. Its findings are items 56 to 61.
 
+- **The three applications together** (section G). Real AlphaLab API, export of six strategies, real AlphaLive process on the simulator with a virtual clock, real AlphaSignal application with a stubbed model, synthetic prices; 15 calendar days each, with the 3 July early close and the 4 July holiday. The ledger equalled the broker at the end of every run, no order was left open and no invariant was broken.
+  - Two undisturbed runs, and one with 58 hard kills at random moments: every trade equals AlphaLab's backtest except two. In those, AlphaLab was waiting after a stop-loss from before the start, which a fresh start cannot know (see known limits).
+  - One with 61 broker outages of 1 to 15 minutes: same result, one such case.
+  - One with AlphaSignal: three entries blocked, four allowed. All seven scores equal a recomputation from the news items. One stop was hit in the backtest only: slippage put its level 4 cents higher, and the day's low lay in between.
+- **Clean installs** (section I). Each service installs with its own requirements only, on the Python version of its Dockerfile, and every module can be imported.
+- **Secrets in logs** (section I). Telegram, Alpaca and AlphaSignal clients made to fail in seven ways at DEBUG level: no token or key in the log.
+
 ## Needs Bernardo
 
 1. **The daily loss limit counts realised losses only.** With an open loss of 7% and a 5% limit, new entries are still allowed. Options: (a) keep it, the stops cover open losses; (b) also block entries when the account is down by the limit since the morning. Recommendation: (b), because it only blocks entries.
@@ -140,6 +152,8 @@ AlphaLive, after the third review and section B:
 - A position you open by hand after the bot's own one was stopped keeps the old entry date for the optional minimum hold of `greenblatt_weekly` (off in the shipped configs).
 - News headlines in which a bank rates another company ("Morgan Stanley upgrades Nvidia") count as news about the bank too. The model is told to ignore other companies.
 - AlphaLab's batch and compare tables still rank a run without trades by its Sharpe ratio of 0; the heatmap shows 0 for it.
+- On its very first start the bot cannot know that a strategy is waiting after a stop-loss in AlphaLab's backtest, so its first trade can be one that the backtest does not have. It happened in 3 of 24 strategy starts.
+- Published advisories that do not apply here: `curl-cffi` 0.13 (through yfinance; fetches Yahoo addresses only) and `react-router` 6 (needs links from strangers or server rendering; the fix is a new major version).
 
 - A strategy's limit sell that does not fill rests until the end of the day without a message; the stop-loss replaces it. All shipped configs use market orders.
 - If Alpaca keeps answering 404 for a close it confirmed before, the ticker stays locked. This is reported hourly, but `release_quarantine.py` does not cover it.
