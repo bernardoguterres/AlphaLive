@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 
 
+def _shares(qty) -> str:
+    """Share count without losing a fraction: 10, 0.4567."""
+    return f"{float(qty):.6f}".rstrip("0").rstrip(".")
+
+
 class TelegramCommandListener:
     """
     Polls Telegram for incoming commands on a background thread.
@@ -304,12 +309,12 @@ class TelegramCommandListener:
                 for pos in positions:
                     if pos.unrealized_pl is None or pos.unrealized_plpc is None:
                         pos_lines.append(
-                            f"  • {pos.symbol}: {int(pos.qty)} shares, no price"
+                            f"  • {pos.symbol}: {_shares(pos.qty)} shares, no price"
                         )
                         continue
                     pnl_sign = "+" if pos.unrealized_pl >= 0 else ""
                     pos_lines.append(
-                        f"  • {pos.symbol}: {int(pos.qty)} shares, "
+                        f"  • {pos.symbol}: {_shares(pos.qty)} shares, "
                         f"{pnl_sign}{pos.unrealized_plpc:.2f}% "
                         f"(${pnl_sign}{pos.unrealized_pl:.2f})"
                     )
@@ -553,7 +558,7 @@ class TelegramCommandListener:
         self._close_all_requested_at = time.time()
 
         pos_list = "\n".join(
-            [f"  • {pos.symbol}: {int(pos.qty)} shares" for pos in positions]
+            [f"  • {pos.symbol}: {_shares(pos.qty)} shares" for pos in positions]
         )
         scope_note = (
             f" across {len(self.strategy_configs)} strategies"

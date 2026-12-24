@@ -127,3 +127,17 @@ def test_resume_reports_the_dashboard_kill_switch(bot):
     b.listener._handle_command("/resume")
     assert "Trading Resumed" not in said(b)[-1]
     assert "dashboard" in said(b)[-1].lower()
+
+
+def test_fractional_shares_are_shown(bot):
+    b = bot()
+    b.listener.broker = Mock(paper=True)
+    b.listener.broker.get_account.return_value = SimpleNamespace(
+        equity=1000.0, buying_power=500.0
+    )
+    b.listener.broker.get_all_positions.return_value = [
+        SimpleNamespace(symbol="AAPL", qty=0.4567, unrealized_pl=1.0, unrealized_plpc=2)
+    ]
+    b.listener._handle_command("/status")
+    b.listener._handle_command("/close_all")
+    assert all("0.4567 shares" in text for text in said(b))
