@@ -208,15 +208,21 @@ _DEFAULT_STATE: Dict[str, Any] = {
 
 
 def _read_state() -> Dict[str, Any]:
+    """The bot's state; defaults plus a `state_error` when it cannot be read,
+    so that a wrong path is not shown as a quiet day."""
     path = os.getenv("STATE_FILE", _DEFAULT_STATE_FILE)
     try:
         with open(path) as f:
-            return json.load(f)
+            state = json.load(f)
+        if not isinstance(state, dict):
+            raise ValueError("not a JSON object")
+        return state
     except FileNotFoundError:
-        return dict(_DEFAULT_STATE)
+        error = "State file not found"
     except Exception as exc:
         logger.warning(f"Could not read state file: {exc}")
-        return dict(_DEFAULT_STATE)
+        error = "State file cannot be read"
+    return {**_DEFAULT_STATE, "state_error": error}
 
 
 # ---------------------------------------------------------------------------
@@ -567,8 +573,9 @@ def _build_payload() -> Dict[str, Any]:
         "broker_connected": broker_ok,
         "broker_error": broker_err,
         "paper_trading": _paper_flag(),
-        "server_time": datetime.now().isoformat(),
+        "server_time": _server_time(),
         "state_file": os.getenv("STATE_FILE", _DEFAULT_STATE_FILE),
+        "state_error": state.get("state_error"),
         "railway_configured": bool(
             os.getenv("RAILWAY_API_TOKEN")
             and os.getenv("RAILWAY_SERVICE_ID")
@@ -856,8 +863,9 @@ async def api_health():
         "broker_connected": broker_ok,
         "broker_error": broker_err,
         "paper_trading": _paper_flag(),
-        "server_time": datetime.now().isoformat(),
+        "server_time": _server_time(),
         "state_file": os.getenv("STATE_FILE", _DEFAULT_STATE_FILE),
+        "state_error": state.get("state_error"),
         "railway_configured": bool(
             os.getenv("RAILWAY_API_TOKEN")
             and os.getenv("RAILWAY_SERVICE_ID")

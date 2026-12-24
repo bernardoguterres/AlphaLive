@@ -103,3 +103,28 @@ def test_the_strictest_daily_loss_limit_counts(setup):
     assert risk["halts"] == []
     setup.state.add_daily_pnl(-50.0)
     assert _risk(setup)["halts"] == ["daily loss limit"]
+
+
+@pytest.mark.parametrize(
+    "damage, message",
+    [
+        (None, "State file not found"),
+        ("{", "State file cannot be read"),
+        ("[]", "State file cannot be read"),
+    ],
+)
+def test_unreadable_state_is_not_a_quiet_day(setup, damage, message):
+    setup.state.close()
+    setup.file.unlink()
+    if damage is not None:
+        setup.file.write_text(damage)
+    assert dashboard_server._build_payload()["health"]["state_error"] == message
+    assert setup.client.get("/api/health").json()["state_error"] == message
+
+
+def test_server_time_has_an_offset(setup):
+    for shown in (
+        dashboard_server._build_payload()["health"]["server_time"],
+        setup.client.get("/api/health").json()["server_time"],
+    ):
+        assert datetime.fromisoformat(shown).utcoffset() is not None

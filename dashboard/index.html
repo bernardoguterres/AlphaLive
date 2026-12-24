@@ -198,7 +198,7 @@
         <dd>Equity</dd>
       </div>
       <div class="stat">
-        <dt>Today's P&amp;L</dt>
+        <dt>Realized P&amp;L today</dt>
         <dd :class="tone(risk?.daily_pnl)" x-text="signedMoney(risk?.daily_pnl)">-</dd>
         <dd x-text="risk?.equity ? pct(risk.daily_pnl / risk.equity * 100) + ' of equity' : ''"></dd>
       </div>
@@ -280,7 +280,7 @@
     <div class="grid-main">
       <section class="section" aria-labelledby="pnl-title">
         <div class="section-head">
-          <h2 id="pnl-title">Today's P&amp;L</h2>
+          <h2 id="pnl-title">Realized P&amp;L today</h2>
           <div class="aside num" x-show="hasActivity()">
             <span>High <span :class="tone(sessionRange().high)" x-text="signedMoney(sessionRange().high)"></span></span>
             <span>Low <span :class="tone(sessionRange().low)" x-text="signedMoney(sessionRange().low)"></span></span>
@@ -292,7 +292,7 @@
           <canvas id="pnlChart" role="img" :aria-label="'Profit and loss since this page opened, now ' + signedMoney(risk?.daily_pnl)"></canvas>
         </div>
         <div class="empty" x-show="!hasActivity()">
-          <p x-text="pnlSeries.data.length < 2 ? 'Collecting today\'s P&L.' : 'No P&L movement yet this session.'"></p>
+          <p x-text="pnlSeries.data.length < 2 ? 'Collecting today\'s realized P&L.' : 'No P&L movement yet this session.'"></p>
           <p x-text="health?.market?.is_open ? 'The chart starts once P&L moves.' : 'The market is closed; the chart starts when trading resumes.'"></p>
         </div>
         <p class="small muted" style="margin-top: 8px;">Recorded by this browser from the live feed; it resets each day and is not a history.</p>
@@ -386,7 +386,8 @@
           </tfoot>
         </table>
       </div>
-      <div class="empty" x-show="positions.length === 0">
+      <p class="small loss" x-show="positionsError">The broker did not answer; this is the last known list.</p>
+      <div class="empty" x-show="positions.length === 0 && !positionsError">
         <p>No open positions.</p>
         <p>Positions opened by the strategy engine appear here.</p>
       </div>
@@ -449,7 +450,8 @@
             </tbody>
           </table>
         </div>
-        <div class="empty" x-show="orders.length === 0">
+        <p class="small loss" x-show="ordersError">The broker did not answer; this is the last known list.</p>
+        <div class="empty" x-show="orders.length === 0 && !ordersError">
           <p>No orders today.</p>
           <p>Orders the bot submits appear here as they happen.</p>
         </div>
@@ -535,6 +537,8 @@ document.addEventListener('alpine:init', () => {
     account: null,
     positions: [],
     orders: [],
+    positionsError: false,   // the broker did not answer: keep the last list
+    ordersError: false,
     risk: null,
     health: null,
     strategies: [],
@@ -577,8 +581,10 @@ document.addEventListener('alpine:init', () => {
     apply(d) {
       if (d.account !== undefined) this.account = d.account;
       if (d.health !== undefined) this.health = d.health;
-      if (d.positions !== undefined) this.applyPositions(d.positions);
-      if (d.orders !== undefined) this.applyOrders(d.orders);
+      this.positionsError = !!d.positions_error;
+      this.ordersError = !!d.orders_error;
+      if (d.positions !== undefined && !this.positionsError) this.applyPositions(d.positions);
+      if (d.orders !== undefined && !this.ordersError) this.applyOrders(d.orders);
       if (d.risk !== undefined) this.risk = d.risk;
       if (d.strategies !== undefined) this.strategies = d.strategies;
       if (this.risk) this.recordPnl(this.risk.daily_pnl ?? 0);
