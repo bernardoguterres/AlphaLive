@@ -5,6 +5,7 @@ Tests for the RiskManager and GlobalRiskManager classes.
 """
 
 import os
+import pandas as pd
 import pytest
 from datetime import datetime, date, timedelta
 from unittest.mock import patch
@@ -599,6 +600,75 @@ def test_new_day_is_saved_and_can_send_its_alerts_again(risk_manager, tmp_path):
     day = tomorrow.date().isoformat()
     saved = BotState(str(tmp_path / "state.json")).get_risk_counters("AAPL", day)
     assert saved["trades_today"] == 0
+
+
+def test_restart_keeps_the_counters_of_the_day(
+    sample_risk_config, sample_execution_config, sample_strategy_config, tmp_path
+):
+    def start():
+        manager = RiskManager(
+            sample_risk_config,
+            sample_execution_config,
+            "test_strategy",
+            sample_strategy_config.safety_limits,
+        )
+        manager.attach_state(BotState(str(tmp_path / "state.json")), "AAPL")
+        return manager
+
+    def counters(manager):
+        return (
+            manager.trades_today,
+            manager.daily_pnl,
+            [row["pnl"] for row in manager.daily_trades],
+            manager.consecutive_losses,
+            manager.trading_paused_by_circuit_breaker,
+            manager.last_trade_bar_ts,
+            manager.last_reset_date,
+            manager.fill_history_complete,
+        )
+
+    bar = pd.Timestamp("2024-01-10", tz=ET)
+    first = start()
+    for n in range(3):
+        first.record_order_submitted("AAPL", bar)
+        assert start().trades_today == n + 1  # before anything is filled
+        first.record_fill_result(
+            {
+                "ticker": "AAPL",
+                "realized_pnl": -10.0,
+                "round_trip_closed": True,
+                "round_trip_pnl": -10.0,
+            }
+        )
+    today = datetime.now(ET).date()
+    expected = (
+        3,
+        -30.0,
+        [-10.0] * 3,
+        3,
+        True,
+        {"AAPL": "2024-01-10T00:00:00-05:00"},
+        today,
+        True,
+    )
+    assert counters(first) == counters(start()) == expected
+
+    # The next day keeps only the cooldown, and saves the new day at once.
+    tomorrow = datetime.now(ET) + timedelta(days=1)
+    with patch("alphalive.execution.risk_manager.datetime", wraps=datetime) as clock:
+        clock.now.return_value = tomorrow
+        assert counters(start()) == (
+            0,
+            0.0,
+            [],
+            0,
+            False,
+            {"AAPL": "2024-01-10T00:00:00-05:00"},
+            tomorrow.date(),
+            True,
+        )
+        saved = BotState(str(tmp_path / "state.json")).state["risk_counters"]["AAPL"]
+        assert saved["date"] == tomorrow.date().isoformat()
 
 
 def test_position_size_at_its_limits(risk_manager):
