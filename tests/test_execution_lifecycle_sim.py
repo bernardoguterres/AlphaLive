@@ -1006,6 +1006,37 @@ def test_pause_cancels_open_entry_order_and_keeps_partial(sim, tmp_path):
     assert ledger_qty(state) == 30.0  # the executed part is kept and booked
 
 
+def test_pause_leaves_sells_and_other_tickers_alone(sim, tmp_path):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    submit(om, SELL)
+    sell = last_coid(sim)
+    other = state.create_submission_intent("MSFT", "BUY", 1, "market")
+    state.update_submission_intent(
+        other["intent_id"], status="submitted", broker_order_id="msft-order"
+    )
+    assert not om.has_open_entry_order()
+    assert om.cancel_open_entry_orders("dashboard kill switch") == 0
+    assert sim.order(sell)["status"] not in ("canceled", "pending_cancel")
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_order_the_broker_never_got_does_not_hold_a_close_back(sim, tmp_path, side):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    lost = state.create_submission_intent("AAPL", side, 5, "market")
+    state.update_submission_intent(lost["intent_id"], status="uncertain")
+    sent = len(sim.state.orders)
+    result = om.close_position("AAPL", reason="Stop loss")
+    assert result["status"] == "pending"  # sent, waiting for its fill
+    assert len(sim.state.orders) == sent + 1
+    assert sim.order(last_coid(sim))["side"] == "sell"
+
+
 def _daily_bars(n, end_date, start_price=100.0):
     days = pd.bdate_range(end=end_date, periods=n)
     bars = []
