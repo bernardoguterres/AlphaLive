@@ -19,6 +19,8 @@ finish before asserting on the httpx mock - they go through the real
 public send_message() -> queue -> worker path, same as production.
 """
 
+import re
+import threading
 import time
 import pytest
 from unittest.mock import Mock, patch
@@ -457,3 +459,80 @@ def test_rejected_token_turns_notifications_off_without_retrying(status):
         mock_sleep.assert_not_called()
     assert notifier.enabled is False
     assert notifier.send_message("later") is False  # nothing queued
+
+
+# --- Telegram HTML parsing -------------------------------------------------
+
+
+def _telegram_html_api(delivered):
+    """sendMessage as documented: in HTML mode a "<" that does not open a
+    supported tag fails the whole message with 400."""
+
+    def post(url, json, timeout):
+        names = re.findall(r"<(/?[^\s>]*)", json["text"])
+        allowed = {"b", "/b", "code", "/code", "i", "/i", "pre", "/pre"}
+        if json.get("parse_mode") == "HTML" and set(names) - allowed:
+            return Mock(
+                status_code=400,
+                text='{"ok":false,"error_code":400,"description":"Bad Request: '
+                "can't parse entities: Unsupported start tag\"}",
+            )
+        delivered.append(json["text"])
+        return Mock(status_code=200, text='{"ok": true}')
+
+    return post
+
+
+def test_message_telegram_cannot_parse_is_sent_as_plain_text():
+    """BUY reasons such as "RSI 28.10 < 30" were refused and lost, and three
+    in a row switched every later alert off for 10 minutes."""
+    delivered = []
+    notifier = TelegramNotifier(bot_token="t", chat_id="1")
+    with (
+        patch("httpx.post", side_effect=_telegram_html_api(delivered)),
+        patch("time.sleep") as sleep,
+    ):
+        for _ in range(3):
+            notifier.send_trade_notification("AAPL", "BUY", 1, 100.0, "RSI 28.10 < 30")
+        notifier.send_alert("position drift")
+        notifier._queue.join()
+        sleep.assert_not_called()
+    assert len(delivered) == 4
+    assert "RSI 28.10 < 30" in delivered[0]
+    assert "<b>" not in delivered[0]  # no raw tags in the plain text
+    assert "<b>" in delivered[3]  # messages that parse keep their formatting
+    assert notifier.telegram_offline is False
+
+
+# --- Delivery before the process exits -------------------------------------
+
+
+def test_flush_waits_for_queued_messages():
+    notifier = TelegramNotifier(bot_token="t", chat_id="1")
+    delivered = []
+
+    def slow_post(url, json, timeout):
+        time.sleep(0.2)
+        delivered.append(json["text"])
+        return Mock(status_code=200, text="{}")
+
+    with patch("httpx.post", side_effect=slow_post):
+        notifier.send_alert("a")
+        notifier.send_alert("b")
+        assert notifier.flush(timeout=5) is True
+    assert len(delivered) == 2
+
+
+def test_flush_gives_up_when_telegram_hangs():
+    notifier = TelegramNotifier(bot_token="t", chat_id="1")
+    release = threading.Event()
+    with patch("httpx.post", side_effect=lambda *a, **k: release.wait(10)):
+        notifier.send_alert("a")
+        started = time.monotonic()
+        assert notifier.flush(timeout=0.3) is False
+        assert time.monotonic() - started < 2
+        release.set()
+
+
+def test_flush_returns_at_once_when_disabled():
+    assert TelegramNotifier(None, None).flush(timeout=5) is True

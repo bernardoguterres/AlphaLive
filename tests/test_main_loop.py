@@ -18,6 +18,7 @@ import pytest
 
 from alphalive import main as main_module
 from alphalive.config import AppConfig, BrokerConfig, TelegramConfig
+from alphalive.execution.risk_manager import RiskManager as RealRiskManager
 
 ET = ZoneInfo("America/New_York")
 
@@ -413,6 +414,25 @@ def test_main_sigterm_handler_sends_shutdown_notification(main_mocks):
 
     assert exc_info.value.code == 0
     main_mocks["notifier"].send_shutdown_notification.assert_called_once()
+    # Sends happen on a daemon thread that dies with the process.
+    calls = [c[0] for c in main_mocks["notifier"].method_calls]
+    assert calls.index("flush") > calls.index("send_shutdown_notification")
+
+
+def test_risk_manager_alerts_reach_telegram(main_mocks):
+    """RiskManager was built without the notifier, so circuit-breaker,
+    degraded-mode and trade-limit alerts were only ever logged."""
+    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
+    with (
+        patch("alphalive.main.RiskManager", RealRiskManager),
+        patch("alphalive.main.OrderManager") as order_manager_cls,
+    ):
+        order_manager_cls.return_value.fill_events = []
+        main_module.main(config_path="dummy.json")
+    risk = order_manager_cls.call_args.kwargs["risk_manager"]
+    main_mocks["notifier"].send_alert.reset_mock()
+    risk.enter_degraded_mode("broker down")
+    main_mocks["notifier"].send_alert.assert_called_once()
 
 
 def test_main_replay_mode_runs_simulator_and_exits(main_mocks):

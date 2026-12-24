@@ -671,6 +671,7 @@ def _run_startup_warmup(
                 continue
             logger.critical(f"Startup data staleness for {ticker}: {e}")
             notifier.send_error_alert(f"❌ Startup failed for {ticker}: {str(e)}")
+            notifier.flush()
             sys.exit(1)
         except Exception as e:
             logger.error(f"Startup warmup failed for {ticker}: {e}", exc_info=True)
@@ -1699,6 +1700,7 @@ def main(
             execution_config=strategy_config.execution,
             strategy_name=strategy_name,
             safety_limits=strategy_config.safety_limits,
+            notifier=notifier,
             global_risk=global_risk,
         )
         # Persisted daily counters (trade count, realised P&L, loss streak,
@@ -1845,6 +1847,7 @@ def main(
                 "portfolio_value": account.equity,
             }
             notifier.send_shutdown_notification(summary)
+            notifier.flush()
         except Exception as e:
             logger.error(f"Failed to send shutdown notification: {e}")
 

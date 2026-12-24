@@ -9,6 +9,7 @@ Calls Telegram Bot API directly via HTTPS POST.
 """
 
 import queue
+import re
 import threading
 import time
 import logging
@@ -144,6 +145,21 @@ class TelegramNotifier:
             )
             return False
 
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until queued messages are sent; call before exiting.
+
+        The worker is a daemon thread, so anything still queued is lost when
+        the process ends. Returns False if the timeout passed first.
+        """
+        deadline = time.monotonic() + timeout
+        with self._queue.all_tasks_done:
+            while self._queue.unfinished_tasks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._queue.all_tasks_done.wait(remaining)
+        return True
+
     def _send_now(self, text: str, parse_mode: str = "HTML") -> bool:
         """
         Actually send a message via the Telegram Bot API (blocking - only
@@ -185,6 +201,14 @@ class TelegramNotifier:
         def _post_once() -> httpx.Response:
             payload = {"chat_id": self.chat_id, "text": text, "parse_mode": parse_mode}
             response = httpx.post(self.api_url, json=payload, timeout=10.0)
+            if response.status_code == 400 and "parse entities" in response.text:
+                # Text such as "RSI 28 < 30" is not valid Telegram HTML and the
+                # whole message is refused. Send it unformatted instead.
+                payload = {
+                    "chat_id": self.chat_id,
+                    "text": re.sub(r"</?(?:b|i|code|pre)>", "", text),
+                }
+                response = httpx.post(self.api_url, json=payload, timeout=10.0)
             if response.status_code != 200:
                 # Not a raise-for-status HTTP client error - raise our own
                 # exception so the shared retry loop treats a non-200
