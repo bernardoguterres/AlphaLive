@@ -7,7 +7,7 @@
 
 ## Final report
 
-**Is it safe on a paper account? Yes for the daily and weekly strategies, from this branch.** `main` still has the faults listed below. In the last full runs against the local simulator, with hard kills and outages, there was no double order, no short position and no lasting difference between the bot's books and the broker's. Not yet for real money, for three reasons:
+**Is it safe on a paper account? Yes for the daily and weekly strategies.** The fixes below were merged into `main` on 24 December. In the last full runs against the local simulator, with hard kills and outages, there was no double order, no short position and no lasting difference between the bot's books and the broker's. Not yet for real money, for three reasons:
 
 - Nothing has run against Alpaca itself, only against the simulator. The paper account is the test that is missing.
 - Every independent review still found faults, up to the last hours. Some were in fixes made the same night (items 50, 51, 58, 74, 84, 93, 107 to 111 and 114). They are fixed, but rare ones are probably left. The last two fixes (114 and 115) were checked with the reviewer's own examples and new tests, not by another review.
@@ -31,14 +31,16 @@ Eight, under "Needs Bernardo". Most important: the daily loss limit ignores open
 
 ### Tests
 
-| Suite | Baseline | Now |
-|---|---|---|
-| AlphaLab backend | 824 | 993 passed |
-| AlphaLab frontend | 100 | 103 passed; lint, typecheck and build pass |
-| AlphaLive | 1247 | 1760 passed |
-| AlphaSignal | 500 | 530 passed |
+| Suite | Baseline | End of the night | After removing duplicates |
+|---|---|---|---|
+| AlphaLab backend | 824 | 993 passed | 558 passed |
+| AlphaLab frontend | 100 | 103 passed; lint, typecheck and build pass | unchanged |
+| AlphaLive | 1247 | 1760 passed | 998 passed |
+| AlphaSignal | 500 | 530 passed | 336 passed |
 
-No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. The three branches have 144 new commits (AlphaLab 23, AlphaLive 112, AlphaSignal 9). Author and committer of every one is Bernardo Guterres.
+No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. Author and committer of every commit is Bernardo Guterres.
+
+**How the duplicates were found.** For every test, the lines and branches it runs were recorded, and the smallest set with the same coverage was chosen. Then 5,258 deliberate errors were planted, and 1,352 pieces of earlier source changes were undone one at a time. Where only a removed test noticed, it was kept. About 100 more were kept by hand, because they stand for a whole situation that one changed line does not imitate: a crash between an order and its answer, a pause that must not stop sells, prices from the future. Coverage inside functions is unchanged. In AlphaLive and AlphaLab the deliberate errors were a random sample, so a few removed tests may still have caught something that no other test does. Some tests named below were removed as duplicates.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
