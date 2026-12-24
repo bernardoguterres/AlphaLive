@@ -3,7 +3,7 @@
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
 - **Status:** running (cut off by the usage limit from 04:45 to 05:42 UTC)
-- **Next:** resolve the fifth review (code of `313a23e`: Telegram commands, exits, sizing, signal history). Then: a daily or intraday check that runs before the newest bar has arrived (`_validate_data_quality` accepts one missing weekday), then sections E (metrics by hand, look-ahead, costs), F, G, H and I.
+- **Next:** section G: multi-day runs of the three real applications on one virtual clock (AlphaLab export, AlphaLive process on the simulator, AlphaSignal with a stubbed model), clean first, then with crashes and outages; compare every trade with AlphaLab's backtest. Then H (every screen in a browser), I, and the independent review of `10c801e` and later.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -85,6 +85,19 @@ AlphaLive, after the third review and section B:
 53. **Damaged state files** (low). A `schema_version` that is not a number ended the start with a TypeError instead of using the backup. `305cec8`.
 54. **Position answers with absent fields** (low) made every position unreadable, and with it every stop. `7aa17b7`.
 55. **Replay mode** (medium, no orders). It fed daily bars to weekly strategies, used prices that were not adjusted for splits, bought back at the price of a stop, kept positions it never got, and counted open trades as losses. `d4376c4`. Tests: `tests/test_replay_live_rules.py`.
+56. **Signals decided on yesterday's or the last hour's bar** (high, money). When Alpaca delivers the newest bar a few seconds late, or a cached answer was still valid, the check used the bar before it and the newest one was never looked at. Daily, hourly and 15-minute checks now wait for the expected bar and, if it never comes, decide on the older one (with an alert for daily strategies). With bars 5 or 15 seconds late, 38 and 118 of 240 checks used the wrong bar before; now 0. A start in the five minutes before a bar ended missed its SELL in 12 of 12 cases; now 0. Tests: `test_signal_check_retry.py`. `10c801e`.
+57. **Stop-loss held up without a word** (medium, money). If an entry order was partly filled and could not be cancelled, the stop waited for it for hours and nobody was told. Test: `test_stop_loss_held_up_by_a_stuck_entry_order_is_reported`. `01dae9e`.
+58. **Position without an average price** (medium, caused by `7aa17b7` tonight for the first point). It ended the process on every restart, the stop-loss was not checked although the entry was on record, and the drift halt failed while writing its own message. Tests: `test_startup_with_an_unknown_position_without_an_entry_price`, `test_stop_loss_uses_the_recorded_entry_when_the_broker_sends_none`, `test_drift_halts_when_the_position_has_no_entry_price`. `01dae9e`.
+59. **`/close_all`** (medium). It said "Positions Closed" while shares bought a moment ago were held (Alpaca's list lagged). A request read more than a minute late asked for a confirmation it then refused (caused by `bb099d7` tonight). Ten queued `/status` messages blocked it. `0ba418d`, `9be1f84`.
+60. **`/status` and `/resume` did not match what a BUY would meet** (low). "No" with the daily loss limit already reached or a ticker locked by an unclear order; "Yes" for a halt of the day before. A dry run was shown as paper trading. `addf05d`.
+61. **Too little history for long holding limits** (low; the shipped configs are not affected). With a holding limit of 250 bars the SELL was missed. `82df874`.
+62. **AlphaLab recommended settings that never trade** (medium). The optimizer ranks by Sharpe ratio, and 0 for no trades beat every losing setting. `e0815b5`.
+63. **AlphaLab's price cache failed under parallel requests** (medium). Two requests writing its index at the same moment lost entries or raised errors; an interrupted save made the cache unreadable. `60f0f04`.
+64. **AlphaSignal missed every filing published after it was started** (high). The SEC library fixes its end date when it is imported. A server that ran for weeks reported "completed" and never saw a new 10-Q. Skipped filings are now reported too. `1141cb1`.
+65. **News dated in the future** (medium) counted as today's news on a later day. `b7d7f53`.
+66. **Citations** (low). Only `[Source 1]` was understood. `[Source 1, 3]`, `[Sources 1 and 2]` or `(source 2)` kept the model's numbers while the list was numbered anew, so they led to another document. `ac9998a`.
+
+**Mistake made tonight and undone:** a test of the AlphaLab API overwrote your notification settings (`alphalab/backend/configs/app_settings.json`), and the file went out with `e0815b5`. `5fd9472` restores it exactly. No secret was involved.
 
 ## Checked, no bug found
 
@@ -104,6 +117,12 @@ AlphaLive, after the third review and section B:
 - AlphaLab's tests make no outside connection (run behind a recording proxy).
 - Minimum hold of `greenblatt_weekly` (tracker X3): already fixed, it counts calendar weeks.
 
+- **Look-ahead in AlphaLab** (section E). Cutting off the future must not change the past: 566 runs with 2,264 cuts over all 9 strategies, from raw (also dirty) bars to trades, without a difference. A strategy with a deliberate look-ahead is detected by the same test.
+- **Metrics by hand** (section E). Return, Sharpe, Sortino, Calmar, drawdown, win rate, profit factor, exposure, monthly returns, benchmark, beta and costs recomputed from the trades and prices in 624 runs. Only rounding differs.
+- Walk-forward selection uses the training part only; prices are adjusted for splits and dividends throughout; cooldown after a protective exit is the same in both repositories.
+- AlphaLab API: 4,300 random and malformed requests over 10 endpoints, no server error and no NaN or infinity in an answer.
+- Fifth independent review (orders, exits, Telegram): 233 crash runs, 359 simulated days, 163 runs with parallel threads and 270 `/close_all` combinations without an oversell, a double buy or a deadlock. Its findings are items 56 to 61.
+
 ## Needs Bernardo
 
 1. **The daily loss limit counts realised losses only.** With an open loss of 7% and a 5% limit, new entries are still allowed. Options: (a) keep it, the stops cover open losses; (b) also block entries when the account is down by the limit since the morning. Recommendation: (b), because it only blocks entries.
@@ -112,8 +131,15 @@ AlphaLive, after the third review and section B:
 3. **AlphaLab's sector rotation research ranks on a close and buys at the same close** (tracker B9, `PortfolioConstructor._run_dynamic`; used by `scripts/sector_rotation_research.py` only). An existing test expects this. Options: (a) keep it; (b) rank on the previous bar. Recommendation: (b); results so far are slightly optimistic.
 4. **AlphaSignal identifies itself to the SEC as `research@alphasignal.com`.** The SEC asks for a real contact, and that domain is probably not yours. Recommendation: set your own address through the environment.
 5. **The bear market filter now really works in all strategies, and AlphaLab does not know it.** Live will skip entries that the backtest took, above all in `rsi_mean_reversion` and `bollinger_rsi_combo`, which buy falling prices. Options: (a) keep it on, as `.env.example` documents, and accept fewer trades than the backtest; (b) set `ENABLE_BEAR_MARKET_FILTER=false` for the same trades as the backtest; (c) add the filter to AlphaLab. Recommendation: (a) now, because it only blocks entries, then (c), so that the exported results describe what runs.
+6. **A share count that differs from Alpaca's can only be cleared by selling.** After such a difference the bot stops new entries, as it should. The alert says to set `TRADING_PAUSED=false`, but that restarts the bot, which finds the same difference and stops again. A missing or an unknown position is taken over at a restart; a different count is not. Options: (a) keep it; (b) take over Alpaca's count at a restart, with an alert. Recommendation: (b). Not changed, because it loosens a safety stop.
+7. **"Test Alpaca" in AlphaLab checks the live account.** Your saved settings contain `"paper_trading": false`. The button only reads, but it will fail with paper keys.
 
 ## Known limits, not changed
+
+- A stop-loss that fills while Alpaca cannot be asked about its order looks like a difference to the 30-minute check, which then stops new entries until you clear it. Rare, and on the safe side.
+- A position you open by hand after the bot's own one was stopped keeps the old entry date for the optional minimum hold of `greenblatt_weekly` (off in the shipped configs).
+- News headlines in which a bank rates another company ("Morgan Stanley upgrades Nvidia") count as news about the bank too. The model is told to ignore other companies.
+- AlphaLab's batch and compare tables still rank a run without trades by its Sharpe ratio of 0; the heatmap shows 0 for it.
 
 - A strategy's limit sell that does not fill rests until the end of the day without a message; the stop-loss replaces it. All shipped configs use market orders.
 - If Alpaca keeps answering 404 for a close it confirmed before, the ticker stays locked. This is reported hourly, but `release_quarantine.py` does not cover it.
