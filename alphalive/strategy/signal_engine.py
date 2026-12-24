@@ -410,7 +410,9 @@ class SignalEngine:
                 df = indicators.add_all_for_strategy(raw_snapshot, *settings_snapshot)
             except Exception as e:
                 logger.error(f"Failed to add indicators: {e}", exc_info=True)
-                return self._no_signal(f"Indicator calculation failed: {e}", start_time)
+                return self._no_signal(
+                    f"Indicator calculation failed: {e}", start_time, failed=True
+                )
             self._cached_raw_df = raw_snapshot
             self._cached_indicator_settings = settings_snapshot
             self._cached_df = df
@@ -432,7 +434,9 @@ class SignalEngine:
 
         except Exception as e:
             logger.error(f"Signal generation failed: {e}", exc_info=True)
-            return self._no_signal(f"Signal generation error: {e}", start_time)
+            return self._no_signal(
+                f"Signal generation error: {e}", start_time, failed=True
+            )
 
         # Shadow position (see __init__): the strategy's own exit after a
         # protective exit closes the shadow; there is nothing left to sell.
@@ -1592,9 +1596,14 @@ class SignalEngine:
         return bool(price_below and sma_declining)
 
     def _no_signal(
-        self, reason: str, start_time: float, warmup_complete: bool = True
+        self,
+        reason: str,
+        start_time: float,
+        warmup_complete: bool = True,
+        failed: bool = False,
     ) -> Dict[str, Any]:
-        """Return a HOLD signal with reason."""
+        """Return a HOLD signal with reason. `failed` marks a HOLD that comes
+        from an error, not from the strategy."""
         elapsed = time.time() - start_time
 
         return {
@@ -1603,5 +1612,6 @@ class SignalEngine:
             "reason": reason,
             "indicators": {},
             "warmup_complete": warmup_complete,
+            "failed": failed,
             "generation_time_ms": int(elapsed * 1000),
         }

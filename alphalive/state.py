@@ -414,6 +414,7 @@ class BotState:
             "entry_timestamps": {},  # {ticker: ISO timestamp} for minimum hold enforcement
             "open_positions": {},  # {ticker: {qty, entry_price, opened_at}} - persisted ledger
             "engine_state": {},  # {ticker: {in_position, entry_price, peak_price}} - SignalEngine state
+            "pending_exits": {},  # {ticker: {...}} - sells decided, not yet carried out
             "submission_intents": {},  # {intent_id: {...}} - order submission-intent lifecycle
             "weekly_eval_keys": {},  # {ticker: "YYYY-Www"} - last evaluated ISO week per 1Week strategy
             "daily_eval_dates": {},  # {ticker: "YYYY-MM-DD"} - last completed 1Day evaluation
@@ -653,6 +654,44 @@ class BotState:
             del ledger[ticker]
             self.save()
             logger.info(f"Position ledger: closed {ticker}")
+
+    @_synchronized
+    def set_pending_exit(self, ticker: str, reason: str, next_attempt_at: str) -> None:
+        """Remember that the strategy decided to sell this position. The
+        decision stands until the position is gone, whatever happens to the
+        order. A decision already on record is kept with its attempts."""
+        position = self.state.get("open_positions", {}).get(ticker)
+        pending = self.state.setdefault("pending_exits", {})
+        if position is None or ticker in pending:
+            return
+        pending[ticker] = {
+            "reason": reason,
+            "decided_at": datetime.now(ET).isoformat(),
+            "opened_at": position.get("opened_at"),
+            "attempts": 0,
+            "next_attempt_at": next_attempt_at,
+        }
+        self.save()
+
+    @_synchronized
+    def get_pending_exits(self) -> Dict[str, Dict[str, Any]]:
+        return {t: dict(e) for t, e in self.state.get("pending_exits", {}).items()}
+
+    @_synchronized
+    def has_pending_exit(self, ticker: str) -> bool:
+        return ticker in self.state.get("pending_exits", {})
+
+    @_synchronized
+    def update_pending_exit(self, ticker: str, **fields: Any) -> None:
+        pending = self.state.get("pending_exits", {})
+        if ticker in pending:
+            pending[ticker].update(fields)
+            self.save()
+
+    @_synchronized
+    def clear_pending_exit(self, ticker: str) -> None:
+        if self.state.get("pending_exits", {}).pop(ticker, None) is not None:
+            self.save()
 
     @_synchronized
     def apply_intent_fill_progress(

@@ -1,7 +1,8 @@
-"""A signal check that fails must be repeated in the same session.
+"""A signal check that fails must be repeated in the same session, and a sell
+the strategy decided on must be carried out.
 
 Many exits signal on a single bar. If one failed request ends the check for the
-day, the exit is lost and the position stays open.
+day, or one refused order ends the exit, the position stays open.
 """
 
 import threading
@@ -55,6 +56,7 @@ class Rig:
         self.orders = Mock()
         self.orders.risk.signal_timeout_seconds = 5
         self.orders.execute_signal.side_effect = self._execute
+        self.orders.close_position.side_effect = self._execute
         self.outcomes = []
         self.notifier = Mock()
         self.done, self.last_checks = set(), {}
@@ -68,6 +70,10 @@ class Rig:
         return outcome
 
     def tick(self, now):
+        """The part of a main loop iteration that decides and sells."""
+        main_module._carry_out_pending_exits(
+            {self.ticker: self.orders}, self.state, self.notifier, now
+        )
         main_module._check_signal_for_strategy(
             self.config,
             now,
@@ -89,7 +95,14 @@ class Rig:
 
     @property
     def orders_sent(self):
-        return self.orders.execute_signal.call_count
+        return (
+            self.orders.execute_signal.call_count
+            + self.orders.close_position.call_count
+        )
+
+    @property
+    def checks(self):
+        return self.market_data.get_latest_bars.call_count
 
 
 @pytest.mark.parametrize("failing", ["bars", "account", "positions", "order"])
@@ -135,17 +148,19 @@ def test_intraday_sell_is_repeated_before_the_next_bar(
     assert rig.orders_sent == 2 and rig.state.get_open_positions() == {}
 
 
-def test_sell_that_keeps_failing_is_bounded_and_reported(
+def test_sell_that_keeps_failing_goes_on_slowly_and_is_reported(
     sample_strategy_dict, tmp_path
 ):
     rig = Rig(sample_strategy_dict, tmp_path)
     rig.outcomes = [REFUSED] * 99
-    rig.morning()
-    assert rig.orders_sent == 5
-    last_alert = rig.notifier.send_error_alert.call_args[0][0]
-    assert "position is still open" in last_alert
-    # Not a completed evaluation: a restart may try again.
-    assert rig.state.get_daily_eval_date(rig.ticker) is None
+    for minute in range(120):
+        rig.tick(OPEN + timedelta(minutes=minute))
+    # 9:35, then after 2, 4, 8 and 15 minutes, then every 15 minutes.
+    assert rig.orders_sent == 1 + 3 + 7
+    alerts = [c[0][0] for c in rig.notifier.send_alert.call_args_list]
+    assert len(alerts) == 1 and "still open" in alerts[0]
+    urgent = [c[0][0] for c in rig.notifier.send_error_alert.call_args_list]
+    assert len(urgent) == 1 and "by hand" in urgent[0]
 
 
 def test_sell_without_a_broker_position_is_final(sample_strategy_dict, tmp_path):
@@ -223,3 +238,207 @@ def test_timed_out_signal_cannot_change_the_live_engine(
     assert live is not engine
     assert live.get_state()["protective_exit_ts"] is None
     assert live.min_hold_checker is engine.min_hold_checker
+
+
+@pytest.mark.parametrize("final_status", ["rejected", "cancelled", "abandoned"])
+def test_sell_order_that_dies_later_is_sent_again(
+    sample_strategy_dict, tmp_path, final_status
+):
+    """The order was accepted, so the check is complete, but it never sold."""
+    rig = Rig(sample_strategy_dict, tmp_path)
+    intent = rig.state.create_submission_intent(rig.ticker, "SELL", 10, "market")
+    rig.outcomes = [{"status": "success", "order_status": "submitted"}]
+    for minute in range(10):
+        rig.tick(OPEN + timedelta(minutes=minute))
+    assert rig.orders_sent == 1  # still working at the broker
+
+    rig.state.update_submission_intent(intent["intent_id"], status=final_status)
+    rig.tick(OPEN + timedelta(minutes=10))
+    assert rig.orders_sent == 2 and rig.state.get_open_positions() == {}
+    rig.tick(OPEN + timedelta(minutes=11))
+    assert rig.state.get_pending_exits() == {}
+
+
+def test_sell_decision_survives_a_restart(sample_strategy_dict, tmp_path):
+    rig = Rig(sample_strategy_dict, tmp_path)
+    rig.outcomes = [REFUSED]
+    rig.tick(OPEN)
+    rig.state = BotState(str(tmp_path / "state.json"))
+    rig.done, rig.last_checks = set(), {}
+    rig.morning()
+    assert rig.orders_sent == 2 and rig.state.get_open_positions() == {}
+
+
+def test_sell_decision_does_not_apply_to_a_later_position(
+    sample_strategy_dict, tmp_path
+):
+    rig = Rig(sample_strategy_dict, tmp_path)
+    rig.outcomes = [REFUSED]
+    rig.tick(OPEN)
+    rig.state.record_position_close(rig.ticker)
+    rig.state.record_position_open(rig.ticker, 5, 90.0)
+    rig.morning()
+    assert rig.orders_sent == 1 and rig.ticker in rig.state.get_open_positions()
+
+
+def test_new_buy_signal_cancels_the_sell_decision(sample_strategy_dict, tmp_path):
+    rig = Rig(sample_strategy_dict, tmp_path)
+    rig.outcomes = [REFUSED, {"status": "blocked", "reason": "already held"}]
+    rig.tick(OPEN)
+    rig.engines[rig.ticker].generate_signal.return_value["signal"] = "BUY"
+    rig.done.clear()
+    rig.state.state["daily_eval_dates"] = {}
+    rig.tick(OPEN + timedelta(minutes=1))
+    assert rig.state.get_pending_exits() == {}
+
+
+def test_stop_loss_after_a_strategy_sell_does_not_wait_for_another_exit_signal(
+    sample_strategy_dict, tmp_path
+):
+    """bollinger_rsi_combo stays "long" after a stop-loss until it signals its
+    own exit. If it has done so already, there is nothing left to wait for."""
+    sample_strategy_dict["strategy"] = {
+        "name": "bollinger_rsi_combo",
+        "parameters": {},
+        "description": "test",
+    }
+    rig = Rig(sample_strategy_dict, tmp_path)
+    engine = SignalEngine(rig.config)
+    engine.sync_position(True, entry_price=100.0)
+    rig.state.set_pending_exit(rig.ticker, "strategy exit", OPEN.isoformat())
+    rig.orders.check_exits.return_value = [
+        {"ticker": rig.ticker, "reason": "stop loss"}
+    ]
+    main_module._check_position_exits(
+        Mock(
+            symbol=rig.ticker,
+            qty=10,
+            side="long",
+            avg_entry_price=100.0,
+            current_price=90.0,
+            unrealized_pl=-100.0,
+            unrealized_plpc=-10.0,
+        ),
+        {rig.ticker: 90.0},
+        {rig.ticker: rig.orders},
+        rig.state,
+        Mock(dry_run=False),
+        rig.notifier,
+        {rig.ticker: engine},
+    )
+    assert rig.orders_sent == 1
+    assert engine.get_state()["shadow_position"] is False
+
+
+class Clock:
+    """Drives datetime.now and time.time in alphalive.main."""
+
+    def __init__(self, monkeypatch, now):
+        self.now = now
+        clock = self
+
+        class FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.now.astimezone(tz)
+
+        monkeypatch.setattr(main_module, "datetime", FakeDatetime)
+        monkeypatch.setattr(
+            main_module, "time", Mock(time=lambda: clock.now.timestamp())
+        )
+
+
+@pytest.mark.parametrize("timeframe,step", [("1Hour", 60), ("15Min", 15)])
+def test_late_attempt_does_not_swallow_the_next_bar(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, step
+):
+    """The time of the last check was taken from the repeated attempt, so the
+    next bar's check looked too early and was skipped."""
+    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe=timeframe)
+    bars = rig.market_data.get_latest_bars.return_value
+    failure = RuntimeError("connection reset")
+    rig.market_data.get_latest_bars.side_effect = [failure, failure] + [bars] * 99
+    start = OPEN.replace(hour=11, minute=0, second=5)
+    clock = Clock(monkeypatch, start)
+    checked = []
+    while clock.now < start + timedelta(minutes=2 * step + 1):
+        before = rig.checks
+        rig.tick(clock.now)
+        if rig.checks != before:
+            checked.append((clock.now.hour - 11) * 60 + clock.now.minute)
+        clock.now += timedelta(seconds=31)
+    assert len([m for m in checked if m < step]) == 3  # two failures, one result
+    assert [m // step for m in checked if m >= step] == [1, 2]
+
+
+def test_split_found_by_a_repeated_check_is_reported_once(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe="1Hour")
+    split = rig.market_data.get_latest_bars.return_value.copy()
+    split.iloc[-1] = [25.0, 25.0, 25.0, 25.0, 1e6]
+    failure = RuntimeError("connection reset")
+    rig.market_data.get_latest_bars.side_effect = [failure, failure] + [split] * 99
+    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=5))
+    for _ in range(100):
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=31)
+    alerts = [c[0][0] for c in rig.notifier.send_alert.call_args_list]
+    assert len([a for a in alerts if "CORPORATE ACTION" in a]) == 1
+
+
+@pytest.mark.parametrize("problem", [{"failed": True}, {"warmup_complete": False}])
+def test_hold_that_is_not_a_decision_is_repeated(
+    sample_strategy_dict, tmp_path, problem
+):
+    """An error inside the strategy, or a truncated answer from the data feed,
+    comes back as HOLD. It must not complete the check for the day."""
+    rig = Rig(sample_strategy_dict, tmp_path)
+    sell = rig.engines[rig.ticker].generate_signal.return_value
+    rig.engines[rig.ticker].generate_signal.side_effect = [
+        {**sell, "signal": "HOLD", **problem},
+        sell,
+    ]
+    rig.morning()
+    assert rig.orders_sent == 1 and rig.state.get_open_positions() == {}
+
+
+def test_engine_marks_a_hold_caused_by_an_error(sample_strategy_dict, monkeypatch):
+    engine = SignalEngine(StrategySchema(**sample_strategy_dict))
+
+    def broken(_):
+        raise ValueError("bad bar")
+
+    monkeypatch.setitem(engine._dispatch, engine.strategy_name, broken)
+    bars = pd.DataFrame(
+        {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1e6},
+        index=pd.date_range("2022-01-03", periods=300, freq="B", tz=ET),
+    )
+    result = engine.generate_signal(bars)
+    assert (result["signal"], result["failed"]) == ("HOLD", True)
+
+
+def test_position_closed_between_attempts_is_not_bought_back(
+    sample_strategy_dict, tmp_path
+):
+    rig = Rig(sample_strategy_dict, tmp_path, signal="BUY")
+    bars = rig.market_data.get_latest_bars.return_value
+    rig.market_data.get_latest_bars.side_effect = [RuntimeError("reset"), bars]
+    rig.tick(OPEN)
+    rig.state.record_position_close(rig.ticker)  # stop-loss or /close_all
+    rig.morning()
+    assert rig.checks == 2 and rig.orders_sent == 0
+
+
+def test_intraday_buy_that_was_handed_over_is_not_repeated(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(
+        sample_strategy_dict, tmp_path, signal="BUY", held=False, timeframe="1Hour"
+    )
+    rig.outcomes = [RuntimeError("boom")]
+    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=3))
+    for _ in range(4):
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=15)
+    assert rig.orders_sent == 1

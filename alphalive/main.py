@@ -15,7 +15,9 @@ import sys
 import signal
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Optional
 from zoneinfo import ZoneInfo
 
 from alphalive.config import (
@@ -60,6 +62,10 @@ ET = ZoneInfo("America/New_York")
 # Seconds to wait before repeating a signal check that failed. A 1Day/1Week
 # check that keeps failing gets five attempts between 09:35 and 09:59.
 CHECK_RETRY_DELAYS = (120, 240, 480, 480)
+
+# Seconds before a sell that did not go through is repeated. The last value
+# applies from then on, until the position is gone.
+EXIT_RETRY_DELAYS = (120, 240, 480, 900)
 
 TIMEFRAME_CHECK_INTERVALS = {
     "1Day": None,  # Handled by morning_check_done flag
@@ -800,35 +806,104 @@ def _mark_periodic_check_attempted(
         bot_state.end_weekly_eval(strat_cfg.ticker, _iso_week_key(now_et))
 
 
-def _schedule_check_retry(strat_cfg, now_et: datetime, last_signal_check_map: dict):
+def _is_held(ticker: str, bot_state) -> bool:
+    ledger = bot_state.get_open_positions()
+    return isinstance(ledger, dict) and ticker in ledger
+
+
+@dataclass
+class _CheckRetry:
+    """A signal check that reached no result and is to be repeated."""
+
+    first_failure: datetime
+    was_held: bool  # position open at the first failure
+    due: Optional[datetime] = None  # None while an attempt runs or none is left
+    failures: int = 0
+
+
+def _schedule_check_retry(
+    strat_cfg, now_et: datetime, last_signal_check_map: dict, bot_state
+):
     """Plan another attempt at a check that reached no result. Returns when it
     is due, or None when this was the last one for now. Kept in
     last_signal_check_map, which is cleared every day."""
     key = ("retry", strat_cfg.ticker)
-    failures = last_signal_check_map.get(key, (0, None))[0]
-    due = None
-    if failures < len(CHECK_RETRY_DELAYS):
-        due = now_et + timedelta(seconds=CHECK_RETRY_DELAYS[failures])
-        if strat_cfg.timeframe in ("1Day", "1Week") and due.hour != 9:
-            due = None  # past the 09:35-09:59 window
-    last_signal_check_map[key] = (failures + 1, due)
-    return due
+    if key not in last_signal_check_map:
+        last_signal_check_map[key] = _CheckRetry(
+            first_failure=now_et,
+            was_held=_is_held(strat_cfg.ticker, bot_state),
+        )
+    retry = last_signal_check_map[key]
+    retry.due = None
+    if retry.failures < len(CHECK_RETRY_DELAYS):
+        retry.due = now_et + timedelta(seconds=CHECK_RETRY_DELAYS[retry.failures])
+        if strat_cfg.timeframe in ("1Day", "1Week") and retry.due.hour != 9:
+            retry.due = None  # past the 09:35-09:59 window
+    retry.failures += 1
+    return retry.due
 
 
-def _check_retry_due(strat_cfg, now_et: datetime, last_signal_check_map: dict) -> bool:
-    due = last_signal_check_map.get(("retry", strat_cfg.ticker), (0, None))[1]
-    return due is not None and now_et >= due
-
-
-def _exit_still_needed(ticker: str, bot_state) -> bool:
-    """True while the ledger holds the ticker and no sell or close is working."""
-    ledger = bot_state.get_open_positions()
-    intents = bot_state.list_open_intents()
-    if not isinstance(ledger, dict) or not isinstance(intents, list):
-        return False
-    return ticker in ledger and not any(
-        i["ticker"] == ticker and i["side"] != "BUY" for i in intents
+def _remember_exit(ticker: str, reason: str, now_et: datetime, bot_state) -> None:
+    """Keep a sell decision until the position is gone (see
+    _carry_out_pending_exits). Does nothing when it is gone already."""
+    bot_state.set_pending_exit(
+        ticker,
+        reason,
+        (now_et + timedelta(seconds=EXIT_RETRY_DELAYS[0])).isoformat(),
     )
+
+
+def _carry_out_pending_exits(
+    order_manager_map: dict, bot_state, notifier, now_et: datetime
+) -> None:
+    """Repeat sells that the strategy decided on but that did not go through.
+
+    Many exits signal on one bar only. If the order is refused, gets lost or is
+    cancelled by the broker, nothing would sell the position later. Runs after
+    the order sync, so an order that is still working is left alone.
+    """
+    ledger = bot_state.get_open_positions()
+    working = {i["ticker"] for i in bot_state.list_open_intents() if i["side"] != "BUY"}
+    for ticker, exit_ in bot_state.get_pending_exits().items():
+        position = ledger.get(ticker)
+        if position is None or position.get("opened_at") != exit_["opened_at"]:
+            bot_state.clear_pending_exit(ticker)
+            continue
+        if ticker in working or ticker not in order_manager_map:
+            continue
+        if now_et < datetime.fromisoformat(exit_["next_attempt_at"]):
+            continue
+
+        attempts = exit_["attempts"] + 1
+        delay = EXIT_RETRY_DELAYS[min(attempts, len(EXIT_RETRY_DELAYS) - 1)]
+        bot_state.update_pending_exit(
+            ticker,
+            attempts=attempts,
+            next_attempt_at=(now_et + timedelta(seconds=delay)).isoformat(),
+        )
+        msg = (
+            f"{ticker}: the strategy's sell did not go through and the position is "
+            f"still open. Trying again (attempt {attempts}). Reason to sell: "
+            f"{exit_['reason']}"
+        )
+        logger.warning(msg)
+        if attempts == 1:
+            notifier.send_alert(f"⚠️ {msg}")
+        elif attempts == len(EXIT_RETRY_DELAYS):
+            notifier.send_error_alert(
+                f"⛔ {msg}\nIt will be tried every {EXIT_RETRY_DELAYS[-1] // 60} "
+                f"minutes while the market is open. Check the account and close the "
+                f"position by hand if needed."
+            )
+        try:
+            result = order_manager_map[ticker].close_position(
+                ticker=ticker, reason=exit_["reason"]
+            )
+        except Exception as e:
+            logger.error(f"Repeated sell of {ticker} failed: {e}", exc_info=True)
+            continue
+        if result["status"] == "success":
+            bot_state.clear_pending_exit(ticker)
 
 
 def _check_signal_for_strategy(
@@ -846,7 +921,9 @@ def _check_signal_for_strategy(
     bot_state,
 ) -> None:
     """Run the signal check for one strategy. Mutates morning_checks_done and last_signal_check_map."""
-    retry_due = _check_retry_due(strat_cfg, now_et, last_signal_check_map)
+    retry_key = ("retry", strat_cfg.ticker)
+    retry = last_signal_check_map.get(retry_key)
+    retry_due = retry is not None and retry.due is not None and now_et >= retry.due
     if strat_cfg.timeframe in ("1Day", "1Week"):
         if not (now_et.hour == 9 and now_et.minute >= 35):
             return
@@ -875,38 +952,55 @@ def _check_signal_for_strategy(
                 morning_checks_done.add(strat_cfg.ticker)
                 return
     else:
-        if not retry_due and not should_run_signal_check(
+        if should_run_signal_check(
             strat_cfg.timeframe,
             last_signal_check_map.get(strat_cfg.ticker, 0),
         ):
+            if retry and now_et - retry.first_failure >= timedelta(minutes=1):
+                # A new bar, with its own attempts.
+                last_signal_check_map.pop(retry_key, None)
+                retry, retry_due = None, False
+        elif not retry_due:
             return
+
+    if retry is not None:
+        retry.due = None  # this attempt; planned again only if it fails
 
     logger.info("=" * 80)
     logger.info(f"SIGNAL CHECK: {strat_cfg.strategy.name}/{strat_cfg.ticker}")
     logger.info("=" * 80)
 
     pre_check_state = None  # engine state before this check touched it
+    signal_result = None
     buy_attempted = False
 
-    def finish_incomplete_check(retry: bool = True, abandoned: bool = False):
-        """End a check that reached no result. Returns when the next attempt
-        is due, or None if there is none for now. `abandoned` means a
-        timed-out worker may still be changing the engine."""
+    def check_finished() -> None:
+        """No further attempt for this bar or day."""
+        last_signal_check_map.pop(retry_key, None)
+        finished = time.time()
+        if retry_due and strat_cfg.timeframe in ("1Hour", "15Min"):
+            # Count from the bar this check belongs to. Counting from the late
+            # attempt would make the next bar's check look too early.
+            interval = TIMEFRAME_CHECK_INTERVALS[strat_cfg.timeframe]
+            finished -= (now_et.minute % interval) * 60 + now_et.second
+        last_signal_check_map[strat_cfg.ticker] = finished
+
+    def finish_incomplete_check(repeat: bool = True, abandoned: bool = False) -> None:
+        """End a check that reached no result. `abandoned` means a timed-out
+        worker may still be changing the engine."""
         _mark_periodic_check_attempted(
             strat_cfg, now_et, morning_checks_done, bot_state
         )
-        next_attempt = None
-        if retry:
-            next_attempt = _schedule_check_retry(
-                strat_cfg, now_et, last_signal_check_map
+        if repeat:
+            due = _schedule_check_retry(
+                strat_cfg, now_et, last_signal_check_map, bot_state
             )
-            if next_attempt is not None:
+            if due is not None:
                 logger.info(
-                    f"{strat_cfg.ticker}: check will be repeated at "
-                    f"{next_attempt:%H:%M:%S} ET"
+                    f"{strat_cfg.ticker}: check will be repeated at {due:%H:%M:%S} ET"
                 )
         else:
-            last_signal_check_map.pop(("retry", strat_cfg.ticker), None)
+            check_finished()
         try:
             if pre_check_state is not None:
                 # The signal was not acted on. Forget it (cooldown counters
@@ -925,7 +1019,6 @@ def _check_signal_for_strategy(
             )
         except Exception as e:
             logger.warning(f"Could not reset the engine for {strat_cfg.ticker}: {e}")
-        return next_attempt
 
     try:
         df = market_data.get_latest_bars(
@@ -957,6 +1050,7 @@ def _check_signal_for_strategy(
                 _mark_periodic_check_done(
                     strat_cfg, now_et, morning_checks_done, bot_state, notifier
                 )
+                check_finished()
                 return
 
         timeout = order_manager_map[strat_cfg.ticker].risk.signal_timeout_seconds
@@ -1011,16 +1105,43 @@ def _check_signal_for_strategy(
         except Exception as e:  # display only - never blocks a decision
             logger.debug(f"Could not record last signal: {e}")
 
-        if strat_cfg.strategy.name == "ma_crossover" and not signal_result.get(
-            "warmup_complete", True
-        ):
+        if signal_result.get("failed") is True:
+            # A HOLD that hides an error is not a decision.
+            notifier.send_error_alert(
+                f"Signal check failed: {strat_cfg.strategy.name}/{strat_cfg.ticker} - "
+                f"{signal_result['reason']}"
+            )
+            finish_incomplete_check()
+            return
+
+        if not signal_result.get("warmup_complete", True):
+            # Can be a truncated answer from the data feed.
             logger.warning(
                 f"Skipping signal check for {strat_cfg.ticker}: {signal_result['reason']}"
             )
-            _mark_periodic_check_attempted(
-                strat_cfg, now_et, morning_checks_done, bot_state
-            )
+            finish_incomplete_check()
             return
+
+        if (
+            signal_result["signal"] == "BUY"
+            and retry is not None
+            and retry.was_held
+            and not _is_held(strat_cfg.ticker, bot_state)
+        ):
+            # On time, this check would have found the position open. It was
+            # closed since (stop-loss, /close_all): do not buy it straight back.
+            signal_result = {
+                **signal_result,
+                "signal": "HOLD",
+                "reason": (
+                    "No entry from a repeated check: the position was closed in "
+                    f"between. Strategy reason: {signal_result['reason']}"
+                ),
+            }
+            logger.info(signal_result["reason"])
+
+        if signal_result["signal"] == "BUY":
+            bot_state.clear_pending_exit(strat_cfg.ticker)  # the view has changed
 
         if "indicators" in signal_result:
             indicator_str = " | ".join(
@@ -1177,25 +1298,18 @@ def _check_signal_for_strategy(
                 else:
                     logger.error(f"Trade error: {result['reason']}")
 
-                # Many exits signal on one bar only. Marking the check done
-                # while the position is still held would drop the exit.
-                is_sell = signal_result["signal"] == "SELL"
-                exit_not_sent = (
-                    is_sell
-                    and result.get("order_status") != "dry_run"
-                    and not result.get("nothing_held")
-                    and _exit_still_needed(strat_cfg.ticker, bot_state)
-                )
-                if exit_not_sent or result.get("retryable_before_submission"):
-                    if finish_incomplete_check() is None and is_sell:
-                        msg = (
-                            f"{strat_cfg.ticker}: the strategy wants to sell but no "
-                            f"sell order could be placed. The position is still open "
-                            f"and this will not be tried again until the next "
-                            f"scheduled check. Reason: {result.get('reason')}"
+                if signal_result["signal"] == "SELL":
+                    if result.get("order_status") != "dry_run" and not result.get(
+                        "nothing_held"
+                    ):
+                        _remember_exit(
+                            strat_cfg.ticker,
+                            signal_result["reason"],
+                            now_et,
+                            bot_state,
                         )
-                        logger.critical(msg)
-                        notifier.send_error_alert(f"⛔ {msg}")
+                elif result.get("retryable_before_submission"):
+                    finish_incomplete_check()
                     return
 
     except DataStaleError as e:
@@ -1215,9 +1329,12 @@ def _check_signal_for_strategy(
         notifier.send_error_alert(
             f"Signal check failed: {strat_cfg.strategy.name}/{strat_cfg.ticker}"
         )
-        # Once a BUY has been handed over its outcome is not known here.
-        finish_incomplete_check(retry=not buy_attempted)
-        return
+        if not (signal_result and signal_result["signal"] == "SELL"):
+            # Once a BUY has been handed over its outcome is not known here.
+            finish_incomplete_check(repeat=not buy_attempted)
+            return
+        # The decision to sell stands; only carrying it out failed.
+        _remember_exit(strat_cfg.ticker, signal_result["reason"], now_et, bot_state)
 
     # Persist engine state (stateful strategies must survive restarts).
     # Reconcile engine state with ledger: an entry BUY that was blocked
@@ -1238,8 +1355,7 @@ def _check_signal_for_strategy(
     _mark_periodic_check_done(
         strat_cfg, now_et, morning_checks_done, bot_state, notifier
     )
-    last_signal_check_map[strat_cfg.ticker] = time.time()
-    last_signal_check_map.pop(("retry", strat_cfg.ticker), None)
+    check_finished()
 
 
 def _check_position_exits(
@@ -1296,6 +1412,9 @@ def _check_position_exits(
             ticker=exit_signal["ticker"],
             reason=exit_signal["reason"],
         )
+        # If the strategy has already decided to sell, this only carries that
+        # out. It must not start waiting for another exit signal.
+        strategy_exited = bot_state.has_pending_exit(ticker) is True
 
         if result["status"] == "success":
             # Confirmed flat at the broker. The fill itself (P&L,
@@ -1310,7 +1429,11 @@ def _check_position_exits(
             # until their own exit (as in the AlphaLab backtest);
             # the others are reset to flat. Also opens the opt-in
             # ma_crossover re-entry window.
-            if signal_engine_map and ticker in signal_engine_map:
+            if (
+                signal_engine_map
+                and ticker in signal_engine_map
+                and not strategy_exited
+            ):
                 signal_engine_map[ticker].on_protective_exit(
                     datetime.now(ET), confirmed_flat=True
                 )
@@ -1328,7 +1451,11 @@ def _check_position_exits(
             # the opt-in ma_crossover re-entry window here too: if
             # the close never completes, the ledger keeps the
             # position and sync_position(True) clears the window.
-            if signal_engine_map and ticker in signal_engine_map:
+            if (
+                signal_engine_map
+                and ticker in signal_engine_map
+                and not strategy_exited
+            ):
                 signal_engine_map[ticker].on_protective_exit(
                     datetime.now(ET), confirmed_flat=False
                 )
@@ -2141,6 +2268,13 @@ def main(
                 except Exception as e:
                     logger.error(f"Order sync failed: {e}", exc_info=True)
             _sync_engines_with_ledger(signal_engine_map, bot_state)
+            if not app_config.dry_run:
+                try:
+                    _carry_out_pending_exits(
+                        order_manager_map, bot_state, notifier, now_et
+                    )
+                except Exception as e:
+                    logger.error(f"Repeating open sells failed: {e}", exc_info=True)
             if _pause_reason:
                 for _om in order_manager_map.values():
                     try:
