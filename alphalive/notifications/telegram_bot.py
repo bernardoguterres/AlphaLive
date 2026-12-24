@@ -383,13 +383,15 @@ class TelegramNotifier:
         """
         pnl = stats.get("pnl", 0.0)
         emoji = "📈" if pnl > 0 else "📉" if pnl < 0 else "➖"
+        # 0 = not recorded: a holiday, or the bot did not run during the session.
+        start = stats.get("start_equity", 0)
 
         text = (
             f"{emoji} <b>Daily Summary</b>\n\n"
             f"<b>Trades:</b> {stats.get('trades', 0)}\n"
-            f"<b>P&L:</b> ${pnl:.2f}\n"
+            f"<b>P&L:</b> {f'${pnl:.2f}' if start else 'unknown'}\n"
             f"<b>Win Rate:</b> {stats.get('win_rate', 0):.1f}%\n"
-            f"<b>Start Equity:</b> ${stats.get('start_equity', 0):.2f}\n"
+            f"<b>Start Equity:</b> {f'${start:.2f}' if start else 'not recorded today'}\n"
             f"<b>End Equity:</b> ${stats.get('end_equity', 0):.2f}"
         )
 

@@ -183,9 +183,17 @@ def test_send_eod_summary_aggregates_orders_and_notifies():
     broker = Mock()
     broker.get_account.return_value = Mock(equity=101000.0)
     notifier = Mock()
+    state = Mock()
+    state.list_all_intents.return_value = [
+        {"created_at": datetime.now(ET).isoformat(), "filled_qty_applied": 10.0}
+    ]
 
     main_module._send_eod_summary(
-        order_manager_map, broker, morning_equity=100000.0, notifier=notifier
+        order_manager_map,
+        broker,
+        morning_equity=100000.0,
+        notifier=notifier,
+        bot_state=state,
     )
 
     notifier.send_daily_summary.assert_called_once()
@@ -194,6 +202,47 @@ def test_send_eod_summary_aggregates_orders_and_notifies():
     assert call_args["pnl"] == 1000.0
     assert call_args["start_equity"] == 100000.0
     assert call_args["end_equity"] == 101000.0
+
+
+def test_daily_summary_counts_stops_and_survives_a_restart(tmp_path, monkeypatch):
+    """A day whose only trade was a stop-loss was reported as "Trades: 0", and
+    the win rate covered every day since the last restart."""
+    from alphalive.state import BotState
+
+    path = str(tmp_path / "state.json")
+    clock = Mock(wraps=datetime)
+    monkeypatch.setattr("alphalive.state.datetime", clock)
+    monkeypatch.setattr(main_module, "datetime", clock)
+
+    def trade(state, ticker, side, price):
+        intent = state.create_submission_intent(ticker, side, 10, "market", "s")
+        state.update_submission_intent(intent["intent_id"], status="submitted")
+        state.apply_intent_fill_progress(intent["intent_id"], 10, price)
+        state.update_submission_intent(intent["intent_id"], status="filled")
+
+    def summary():
+        broker, notifier = Mock(), Mock()
+        broker.get_account.return_value = Mock(equity=990.0)
+        state = BotState(path)
+        main_module._send_eod_summary({}, broker, 1000.0, notifier, state)
+        state.close()
+        return notifier.send_daily_summary.call_args[0][0]
+
+    clock.now.side_effect = lambda tz=None: datetime(2024, 6, 24, 10, tzinfo=ET)
+    state = BotState(path)
+    trade(state, "AAPL", "BUY", 100.0)
+    trade(state, "MSFT", "BUY", 100.0)
+    trade(state, "MSFT", "SELL", 101.0)
+    state.close()
+    assert (summary()["trades"], summary()["win_rate"]) == (3, 100.0)
+
+    clock.now.side_effect = lambda tz=None: datetime(2024, 6, 25, 10, tzinfo=ET)
+    state = BotState(path)
+    trade(state, "AAPL", "CLOSE", 97.0)
+    state.create_submission_intent("NVDA", "BUY", 10, "market", "s")
+    state.close()
+    report = summary()
+    assert (report["trades"], report["win_rate"], report["pnl"]) == (1, 0.0, -10.0)
 
 
 # ---------------------------------------------------------------------------

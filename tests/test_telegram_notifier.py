@@ -446,6 +446,16 @@ def test_send_daily_summary(mock_httpx_success):
     assert "📈" in message  # Positive pnl emoji
 
 
+def test_daily_summary_without_a_start_value(mock_httpx_success):
+    """On a holiday it said "Start Equity: $0.00"."""
+    notifier = TelegramNotifier("test_token", "123456")
+    notifier.send_daily_summary({"trades": 0, "pnl": 0.0, "end_equity": 100450.0})
+    notifier._queue.join()
+    message = mock_httpx_success.call_args[1]["json"]["text"]
+    assert "$0.00" not in message
+    assert "not recorded" in message and "100450.00" in message
+
+
 @pytest.mark.parametrize("status", [401, 404])
 def test_rejected_token_turns_notifications_off_without_retrying(status):
     """A revoked/wrong bot token can never succeed: one attempt, then the

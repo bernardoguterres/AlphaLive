@@ -182,14 +182,26 @@ def _record_broker_call(
             om.risk.record_broker_failure(error)
 
 
-def _collect_fill_events(order_manager_map: dict) -> list:
-    """Broker-confirmed fills booked today across all strategies."""
-    fills = []
-    for om in order_manager_map.values():
-        events = getattr(om, "fill_events", None)
-        if isinstance(events, list):
-            fills.extend(events)
-    return fills
+def _daily_figures(bot_state, start_equity: float, end_equity: float) -> dict:
+    """Today's trades, P&L and win rate for the summary messages.
+
+    Counts today's filled orders in the state file: that includes protective
+    exits, which are not in OrderManager.order_history, and orders placed before
+    a restart.
+    """
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    filled = [
+        i
+        for i in bot_state.list_all_intents()
+        if i["created_at"].startswith(today) and i.get("filled_qty_applied")
+    ]
+    closed = [
+        {"round_trip_closed": True, "round_trip_pnl": i["round_trip_pnl"]}
+        for i in filled
+        if i.get("round_trip_pnl") is not None
+    ]
+    stats = _compute_daily_stats([], start_equity, end_equity, fill_events=closed)
+    return {"trades": len(filled), **stats}
 
 
 def _portfolio_position_count(all_positions: list, bot_state) -> int:
@@ -210,26 +222,17 @@ def _portfolio_position_count(all_positions: list, bot_state) -> int:
 
 
 def _send_eod_summary(
-    order_manager_map: dict, broker, morning_equity: float, notifier
+    order_manager_map: dict, broker, morning_equity: float, notifier, bot_state
 ) -> None:
     """Aggregate today's trades across all strategies and push the daily summary."""
-    all_orders = []
-    for ticker in order_manager_map:
-        all_orders.extend(order_manager_map[ticker].get_order_history())
     try:
         account = broker.get_account()
     except Exception as e:
         _record_broker_call(order_manager_map, success=False, error=e)
         raise
     _record_broker_call(order_manager_map, success=True)
-    fills = _collect_fill_events(order_manager_map)
-    daily_stats = _compute_daily_stats(
-        all_orders, morning_equity, account.equity, fill_events=fills
-    )
     summary = {
-        "trades": len(all_orders),
-        "pnl": daily_stats["pnl"],
-        "win_rate": daily_stats["win_rate"],
+        **_daily_figures(bot_state, morning_equity, account.equity),
         "start_equity": morning_equity,
         "end_equity": account.equity,
     }
@@ -2231,20 +2234,9 @@ def main(
 
         # Get final stats
         try:
-            # Aggregate order history across all strategies
-            all_orders = []
-            for ticker in order_manager_map:
-                all_orders.extend(order_manager_map[ticker].get_order_history())
-
             account = broker.get_account()
-            fills = _collect_fill_events(order_manager_map)
-            daily_stats = _compute_daily_stats(
-                all_orders, morning_equity, account.equity, fill_events=fills
-            )
             summary = {
-                "trades": len(all_orders),
-                "pnl": daily_stats["pnl"],
-                "win_rate": daily_stats["win_rate"],
+                **_daily_figures(bot_state, morning_equity, account.equity),
                 "portfolio_value": account.equity,
             }
             notifier.send_shutdown_notification(summary)
@@ -2389,7 +2381,11 @@ def main(
                         eod_summary_sent = True
                         try:
                             _send_eod_summary(
-                                order_manager_map, broker, morning_equity, notifier
+                                order_manager_map,
+                                broker,
+                                morning_equity,
+                                notifier,
+                                bot_state,
                             )
                             bot_state.mark_eod_sent(current_day)
                             logger.info("EOD summary sent.")
@@ -2539,7 +2535,7 @@ def main(
                 eod_summary_sent = True  # Set flag before attempting
                 try:
                     _send_eod_summary(
-                        order_manager_map, broker, morning_equity, notifier
+                        order_manager_map, broker, morning_equity, notifier, bot_state
                     )
                     bot_state.mark_eod_sent(current_day)
                     logger.info("=== End of Day Summary ===")
@@ -2558,7 +2554,7 @@ def main(
                 eod_summary_sent = True  # Set flag to prevent further retries
                 try:
                     _send_eod_summary(
-                        order_manager_map, broker, morning_equity, notifier
+                        order_manager_map, broker, morning_equity, notifier, bot_state
                     )
                     bot_state.mark_eod_sent(current_day)
                     logger.info("EOD summary sent (retry succeeded)")

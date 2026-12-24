@@ -827,6 +827,7 @@ class BotState:
                     del ledger[ticker]
                     round_trip_closed = True
                     round_trip_pnl = float(cumulative)
+                    intent["round_trip_pnl"] = round_trip_pnl
                     position_after = Decimal("0")
                 else:
                     entry["qty"] = float(position_after)
