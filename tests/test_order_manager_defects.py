@@ -13,6 +13,7 @@ from alphalive.state import (
     BotState,
     INTENT_ABANDONED,
     INTENT_FILLED,
+    INTENT_PARTIALLY_FILLED,
     INTENT_PREPARED,
     INTENT_SUBMITTED,
     INTENT_SUBMITTING,
@@ -249,3 +250,130 @@ def test_operator_release_is_idempotent_and_survives_restart(
     om2 = _om_for(state2, broker, mock_risk_manager, sample_config)
     assert [r for r in om2.sync_open_intents() if r["intent_id"] == intent_id] == []
     assert not state2.release_quarantine_intent(intent_id, "bg", "third time")
+
+
+# (what reconciliation has recorded meanwhile, what the late answer says,
+#  status afterwards, whether the answer was superseded)
+LATE_ANSWERS = {
+    "a filled order is not reopened": (
+        dict(status=INTENT_FILLED, filled_qty_applied=10),
+        dict(mapped=INTENT_SUBMITTED, reported_qty=0.0),
+        INTENT_FILLED,
+        True,
+    ),
+    "an order given up as unknown exists after all": (
+        dict(status=INTENT_ABANDONED),
+        dict(mapped=INTENT_SUBMITTED, reported_qty=0.0),
+        INTENT_SUBMITTED,
+        False,
+    ),
+    "an order given up as unknown stays given up without an answer": (
+        dict(status=INTENT_ABANDONED),
+        dict(mapped=None, last_error="timeout"),
+        INTENT_ABANDONED,
+        True,
+    ),
+    "shares booked already are not forgotten": (
+        dict(status=INTENT_PARTIALLY_FILLED, filled_qty_applied=4),
+        dict(mapped=INTENT_SUBMITTED, reported_qty=0.0),
+        INTENT_PARTIALLY_FILLED,
+        True,
+    ),
+    "an older answer with the same shares does not go back": (
+        dict(status=INTENT_PARTIALLY_FILLED, filled_qty_applied=4),
+        dict(mapped=INTENT_SUBMITTED, reported_qty=4.0),
+        INTENT_PARTIALLY_FILLED,
+        True,
+    ),
+    "an order seen at the broker is not made uncertain by a timeout": (
+        dict(status=INTENT_SUBMITTED, broker_order_id="b1"),
+        dict(mapped=None, last_error="timeout"),
+        INTENT_SUBMITTED,
+        True,
+    ),
+    "a timeout alone leaves the order uncertain": (
+        dict(status=INTENT_SUBMITTING),
+        dict(mapped=None, last_error="timeout"),
+        INTENT_UNCERTAIN,
+        False,
+    ),
+    "the normal case": (
+        dict(status=INTENT_SUBMITTING),
+        dict(mapped=INTENT_SUBMITTED, reported_qty=0.0),
+        INTENT_SUBMITTED,
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", LATE_ANSWERS)
+@pytest.mark.parametrize("side", ["BUY", "CLOSE"])
+def test_late_answer_to_a_submission(
+    sample_config, mock_risk_manager, tmp_path, case, side
+):
+    recorded, answer, status, superseded = LATE_ANSWERS[case]
+    state = BotState(str(tmp_path / "state.json"))
+    om = OrderManager(
+        broker=FakeBroker(),
+        risk_manager=mock_risk_manager,
+        config=sample_config,
+        state=state,
+    )
+    intent = state.create_submission_intent("AAPL", side, 10, "market")
+    state.update_submission_intent(intent["intent_id"], **recorded)
+    result = om._publish_submit_status(intent, broker_order_id="b1", **answer)
+    now = state.get_submission_intent(intent["intent_id"])
+    assert now["status"] == status
+    assert (result is not None) == superseded
+    if not superseded:
+        assert now["broker_order_id"] == "b1"
+        assert now.get("last_error") == answer.get("last_error")
+
+
+@pytest.mark.parametrize("side, kept", [("CLOSE", True), ("BUY", False)])
+def test_quarantined_close_is_not_reopened_by_its_own_late_answer(
+    sample_config, mock_risk_manager, tmp_path, side, kept
+):
+    """All shares are booked, but the broker still showed a position: this is
+    kept for a check by hand."""
+    state = BotState(str(tmp_path / "state.json"))
+    om = OrderManager(
+        broker=FakeBroker(),
+        risk_manager=mock_risk_manager,
+        config=sample_config,
+        state=state,
+    )
+    intent = state.create_submission_intent("AAPL", side, 10, "market")
+    state.update_submission_intent(
+        intent["intent_id"], status=INTENT_UNCERTAIN, filled_qty_applied=10
+    )
+    om._publish_submit_status(intent, INTENT_SUBMITTED, reported_qty=10.0)
+    now = state.get_submission_intent(intent["intent_id"])["status"]
+    assert (now == INTENT_UNCERTAIN) == kept
+
+
+@pytest.mark.parametrize("equity", [0.0, -5.0, float("nan"), float("inf")])
+def test_buy_stops_when_the_refreshed_account_value_is_unusable(
+    sample_config, mock_risk_manager, tmp_path, equity
+):
+    """A fill booked just before the order makes the manager read the account
+    again. Its size and limits must not come from a value like zero or NaN."""
+    broker = FakeBroker()
+    broker.get_account = lambda: type("Account", (), {"equity": equity})()
+    om = OrderManager(
+        broker=broker,
+        risk_manager=mock_risk_manager,
+        config=sample_config,
+        state=BotState(str(tmp_path / "state.json")),
+    )
+    om.sync_open_intents = lambda *a, **k: om.fill_events.append({"side": "BUY"})
+    result = om.execute_signal(
+        ticker="AAPL",
+        signal={"signal": "BUY", "reason": "test"},
+        current_price=150.0,
+        account_equity=100_000.0,
+        current_positions_count=0,
+        total_portfolio_positions=0,
+    )
+    assert result["status"] == "error" and result["retryable_before_submission"]
+    assert broker.submit_calls == []

@@ -401,6 +401,26 @@ def test_execute_signal_high_slippage_sends_alert(om):
     assert len(slippage_alerts) == 1
 
 
+@pytest.mark.parametrize(
+    "fill, percent, alerts",
+    [(151.5, 1.0, 0), (148.5, 1.0, 0), (151.8, 1.2, 1), (148.2, 1.2, 1)],
+)
+def test_slippage_is_measured_against_the_decision_price(om, fill, percent, alerts):
+    om.broker.place_market_order.return_value = _order(filled_avg_price=fill)
+    result = om.execute_signal(
+        ticker="AAPL",
+        signal={"signal": "BUY", "reason": "test"},
+        current_price=150.0,
+        account_equity=100000.0,
+        current_positions_count=0,
+        total_portfolio_positions=0,
+    )
+    assert result["slippage_pct"] == pytest.approx(percent)
+    sent = [c.args[0] for c in om.notifier.send_alert.call_args_list]
+    assert len([a for a in sent if f"{percent}% slippage" in a]) == alerts
+    assert not [a for a in sent if "Partial fill" in a]
+
+
 def test_execute_signal_partial_fill_sends_alert(om):
     om.broker.place_market_order.return_value = _order(qty=66.0, filled_qty=30.0)
 
