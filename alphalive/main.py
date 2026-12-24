@@ -1302,6 +1302,7 @@ def _check_signal_for_strategy(
     pre_check_state = None  # engine state before this check touched it
     signal_result = None
     buy_attempted = False
+    held_since = bot_state.get_held_since(strat_cfg.ticker)
 
     def check_finished() -> None:
         """No further attempt for this bar or day."""
@@ -1334,6 +1335,8 @@ def _check_signal_for_strategy(
                 )
         else:
             check_finished()
+        # The next attempt judges the missed bars again, from the same start.
+        bot_state.restore_held_since(strat_cfg.ticker, held_since)
         try:
             if pre_check_state is not None:
                 # The signal was not acted on. Forget it (cooldown counters

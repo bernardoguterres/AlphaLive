@@ -1107,6 +1107,30 @@ class BotState:
             position["held_since"] = when
             self.state.setdefault("entry_timestamps", {})[ticker] = when
 
+    @_synchronized
+    def get_held_since(self, ticker: str) -> tuple:
+        """What set_held_since() changes, for restore_held_since()."""
+        position = self.state.get("open_positions", {}).get(ticker, {})
+        entered = self.state.get("entry_timestamps", {}).get(ticker)
+        return position.get("opened_at"), position.get("held_since"), entered
+
+    @_synchronized
+    def restore_held_since(self, ticker: str, before: tuple) -> None:
+        """Take set_held_since() back, unless it is another position by now."""
+        opened_at, held_since, entered = before
+        position = self.state.get("open_positions", {}).get(ticker)
+        if position is None or position.get("opened_at") != opened_at:
+            return
+        if position.get("held_since") == held_since:
+            return
+        position.pop("held_since", None)
+        if held_since is not None:
+            position["held_since"] = held_since
+        stamps = self.state.setdefault("entry_timestamps", {})
+        stamps.pop(ticker, None)
+        if entered is not None:
+            stamps[ticker] = entered
+
     def set_dashboard_pause(self, paused: bool):
         """Set the dashboard kill switch.
 

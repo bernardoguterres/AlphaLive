@@ -255,6 +255,40 @@ def test_new_entry_among_missed_bars_restarts_the_holding_limit(
     assert position["held_since"].startswith("2024-01-12")
 
 
+def test_failed_attempt_does_not_move_the_start_of_the_time_held(
+    sample_strategy_dict, tmp_path
+):
+    """The next attempt judged the missed bars with the moved start: a minimum
+    hold then hid the strategy's own exit, and a position to keep was sold."""
+    broken = {"signal": "HOLD", "reason": "x", "confidence": 0.0, "failed": True}
+    signals = {"01-10": "SELL", "01-11": "BUY", "01-15": broken}
+    bot = Days(sample_strategy_dict, tmp_path, signals)
+    bot.morning(10)
+    state, ticker = bot.rig.state, bot.rig.ticker
+    before = state.get_held_since(ticker)
+    assert bot.morning(16) == 0
+    assert state.get_held_since(ticker) == before
+    signals["01-15"] = "HOLD"
+    assert bot.morning(17) == 0
+    held_since = state.get_open_positions()[ticker]["held_since"]
+    assert held_since.startswith("2024-01-12")
+    assert state.state["entry_timestamps"][ticker] == held_since
+
+
+def test_taking_the_start_back_leaves_a_later_position_alone(tmp_path):
+    state = BotState(str(tmp_path / "state.json"))
+    state.record_position_open("AAPL", 10, 100.0)
+    before = state.get_held_since("AAPL")
+    state.record_position_close("AAPL")
+    state.restore_held_since("AAPL", before)
+    assert state.get_open_positions() == {}
+    state.record_position_open("AAPL", 5, 90.0)
+    state.set_held_since("AAPL", "2024-01-12T00:00:00-05:00")
+    after = state.get_held_since("AAPL")
+    state.restore_held_since("AAPL", before)
+    assert state.get_held_since("AAPL") == after
+
+
 def test_purchase_booked_after_an_outage_dates_from_its_decision(tmp_path):
     """The bot died before it saw the fill of its BUY. Dated on the day it came
     back, the position seemed newer than the exits missed meanwhile, and the
