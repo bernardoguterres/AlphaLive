@@ -3,7 +3,7 @@
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
 - **Status:** running
-- **Next:** section B, remaining AlphaLab rows B9, B16 and B26, then the AlphaSignal rows S3–S7 and S9–S13 (rerun each), L6, L13, L14, L15, dashboard pause/halt labels, direct Greenblatt import on daily bars. Resolve the review of `7f9e61d`, `4f0250c`, `da896a3`, `b448878`, `dbc6a48` when it reports.
+- **Next:** resolve the fourth review (code of `9d12a3d`), have the Telegram changes `ce4a926`..`d6d3957` reviewed, then the dashboard: pause/halt labels, null prices, errors shown as "No open positions". Then section D (cross-repo parity) from scratch: for each exportable strategy, the same bars through AlphaLab's backtest and AlphaLive's replay.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -50,7 +50,37 @@ AlphaLab:
 25. **Backtest results kept in memory without limit** (tracker B22). Now the 100 most recent. Commit `0dfc3ad`.
 26. **A test read the developer's Alpaca keys** (tests only). Commit `cfb528c`.
 
+27. **Deleting saved runs** (tracker B16). Fifteen ten-year runs fill the browser's storage and there was no way to remove one. AlphaLab `9b480b3`.
+28. **Changed switches missing from the parameter summary** (tracker B26, low). AlphaLab `cd642a6`.
+
+AlphaSignal:
+
+29. **Silent ingestion failures** (tracker S9, medium). An unreachable feed or an SEC 403 looked like "no news". They are now reported per source. `8cc9d57`.
+30. **The service did not start while the SEC was unreachable** (medium). `d447611`.
+31. **500 instead of 401 for a key with non-ASCII characters**, and for two malformed model answers (low). `36bea22`.
+32. **nDCG rewarded returning fewer results** (tracker S12, low). `9321502`.
+
+AlphaLive, after the third review and section B:
+
+33. **Two sell orders at once** (high, money). A SELL whose answer was lost was not looked up before the stop-loss sent its own; a resting limit SELL kept a stop-loss waiting. The first order is now found, cancelled and replaced. Also: a position that lags behind a cancelled close no longer locks the ticker, and a failing exit alerts once an hour instead of every five minutes. `b4bff21`.
+34. **A sell decided while the entry was still open was lost** (high, money). So was one given while a stop order was working that then died. `9d12a3d`.
+35. **A holding the Alpaca SDK cannot parse switched off every stop** (high, money). `82a85a7`.
+36. **Limit prices with too many decimals** (medium). Alpaca refuses them. `4a326dd`.
+37. **A slow or repeated check could swallow the next one** (medium). `533db0f`.
+38. **The backup of a state file from a newer build was accepted** (low). `ef97f2e`.
+39. **Sentiment requests without a total time limit, and impossible scores accepted** (medium). `01d38b8`.
+40. **`/close_all` left a buy order open** (high, money). It reported nothing to close, or everything closed, while a resting BUY could still fill. Such orders are now listed and cancelled first. `d6d3957`.
+41. **Hours-old `/close_all` and `/resume` carried out after a restart** (high, money). Telegram keeps messages for a day. Requests older than five minutes are now refused with a message; `/pause` always counts. `bb099d7`.
+42. **`/status` said "Trading Paused: No" while trading was stopped** (medium) by `TRADING_PAUSED`, a circuit breaker, degraded mode or the daily loss limit. `/resume` said "Trading Resumed" with the dashboard kill switch on. `ce4a926`.
+43. **`/pause` could be refused by the command rate limit** (medium), and was unknown when sent in a group as `/pause@botname`. `1ff6b81`.
+44. **Fractional positions shown as 0 shares** (tracker L6, low). `8b414ba`.
+45. **Helper scripts** (tracker L14, L15, low). `live_signal_monitor.py` used other bars and other rules than the bot; it now asks the bot's own engine. `analyze_logs.py` never found a trade and counted HOLD twice. `7c756a5`, `fe3e3d9`, `7c8240d`.
+
 ## Checked, no bug found
+
+- `greenblatt_weekly` on daily bars is refused when the config is loaded (`alphalive/config.py`), whatever the file came from.
+- Sentiment per ticker, evidence check, malformed answers and weighting (tracker S3–S6): rerun on the real app with a stubbed model. The aggregate equals the hand calculation.
+- Two processes ingesting at once (tracker S10): 13 rounds with 4 processes and 21 kills, no difference between SQLite and the vectors.
 
 - Order lifecycle under random faults (delays, lost responses, 4xx/5xx, garbled answers, partial fills, cancels, restarts): 818 runs, and 533 runs with a concurrent sync thread, without a violation.
 - Splits 4:1, 1:10 and 3:2 on a held position: ledger, entry and trailing high are rescaled, no false exit.
@@ -67,7 +97,16 @@ AlphaLab:
 1. **The daily loss limit counts realised losses only.** With an open loss of 7% and a 5% limit, new entries are still allowed. Options: (a) keep it, the stops cover open losses; (b) also block entries when the account is down by the limit since the morning. Recommendation: (b), because it only blocks entries.
 2. **A move of more than 20% skips the signal check for the day, sells included.** Bars are already split-adjusted, so a real crash is the likelier cause, and a one-bar exit is lost. Stops still work. Options: (a) keep it; (b) skip entries only. Recommendation: (b).
 
+3. **AlphaLab's sector rotation research ranks on a close and buys at the same close** (tracker B9, `PortfolioConstructor._run_dynamic`; used by `scripts/sector_rotation_research.py` only). An existing test expects this. Options: (a) keep it; (b) rank on the previous bar. Recommendation: (b); results so far are slightly optimistic.
+4. **AlphaSignal identifies itself to the SEC as `research@alphasignal.com`.** The SEC asks for a real contact, and that domain is probably not yours. Recommendation: set your own address through the environment.
+
 ## Known limits, not changed
+
+- A restart right after a failed 15Min or 1Hour check loses the repeat of that one bar.
+- A new BUY signal clears a stored sell decision, also while paused: the strategy wants to hold what is held.
+- After a stored sell is carried out, a re-entry still waits for the configured cooldown.
+- Restoring the state file from its backup is logged, not alerted.
+- AlphaSignal's OpenAI client has no explicit timeout (library default: 10 minutes). AlphaLive gives up after 6 seconds, so a first, uncached request for a ticker may be judged "unavailable".
 
 - Class shares (BRK.B) do not work end to end: Yahoo writes `BRK-B`, Alpaca `BRK.B`, and AlphaSignal accepts one to five letters only. No current config uses one.
 - Refused SELL orders count towards `max_trades_per_day`. This is on the cautious side, because sells are never blocked by that limit.
