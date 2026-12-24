@@ -54,10 +54,11 @@ flowchart TB
     end
 
     JSON --> CFG --> MAIN
-    MAIN --> MD --> SIG --> RISK
-    RISK -->|approved| GATE
+    MAIN --> MD --> SIG --> GATE
     GATE -->|blocked| MAIN
-    GATE --> OM
+    GATE --> RISK
+    RISK -->|blocked| MAIN
+    RISK -->|approved| OM
     OM --> BROKER
     OM -->|warnings| TG
     MAIN -->|alerts, summaries| TG
@@ -75,7 +76,7 @@ AlphaLive is a continuously running process, polling roughly every 30 seconds du
 
 ## Execution Lifecycle and Reliability
 
-Each loop iteration checks the market and the dashboard's pause file, then runs whichever strategy checks are due: `1Day`/`1Week` after ~09:35 ET (a per-ticker "checked today" date, persisted so a restart does not re-evaluate), `1Hour` hourly, `15Min` every 15 minutes, and exits every 5 minutes. A signal check that ends without a result (failed data, account or position request, an error in the strategy, too little history, a timeout) is repeated after 2, 4, 8 and 8 minutes; a `1Day`/`1Week` check only until 09:59 ET. A BUY that was already handed to the broker is never repeated this way. A strategy's decision to SELL is kept in the state file until the position is gone: if the order is refused, lost, rejected or cancelled, the sell is sent again after 2, 4, 8 and then every 15 minutes while the market is open, with an alert. A new BUY signal cancels it. The loop never exits on an unhandled error; a catch-all sleeps 60 seconds and continues.
+Each loop iteration checks the market and the dashboard's pause file, then runs whichever strategy checks are due: `1Day`/`1Week` after ~09:35 ET (a per-ticker "checked today" date, persisted so a restart does not re-evaluate), `1Hour` hourly, `15Min` every 15 minutes, and exits every 5 minutes. A signal check that ends without a result (failed data, account or position request, an error in the strategy, too little history, a timeout) is repeated after 2, 4, 8 and 8 minutes; a `1Day`/`1Week` check only until 09:59 ET. A BUY that was already handed to the broker is never repeated this way. A strategy's decision to SELL is kept in the state file until the position is gone: if the order is refused, lost, rejected or cancelled, the sell is sent again after 2, 4, 8 and then every 15 minutes while the market is open, with an alert. A new BUY signal cancels it. Bars that ended while no check could run (the bot was off, or every attempt failed) are judged at the next check, so an exit that fell on one of them is still carried out; a missed entry is not. The loop never exits on an unhandled error; a catch-all sleeps 60 seconds and continues.
 
 **Risk checks run in a fixed order:** kill switch (`TRADING_PAUSED` / Telegram `/pause`), trade-frequency limit, API budget, degraded-mode status, daily loss limit, consecutive-loss breaker, position caps, cooldown. Every check gates entries only: a SELL is never blocked by a risk check (including the global daily-loss halt), sizes only from held broker quantity, and are blocked with no open position, so AlphaLive never shorts.
 
@@ -154,8 +155,8 @@ Telegram `/performance` reports the strategy’s realized P&L for the current Ea
 | Strategy | Timeframe | Entry | Exit |
 |---|---|---|---|
 | `ma_crossover` | Daily/intraday | Fast SMA crosses above slow SMA | Opposite cross |
-| `rsi_mean_reversion` | Daily/intraday | RSI below oversold | RSI returns to 50 |
-| `momentum_breakout` | Daily/intraday | N-day high breakout + volume surge | Trailing stop / N-day low breakdown |
+| `rsi_mean_reversion` | Daily/intraday | RSI below oversold | RSI above overbought / ATR stop / maximum holding time |
+| `momentum_breakout` | Daily/intraday | N-day high breakout + volume surge | ATR stop / ATR trailing stop / N-day low breakdown |
 | `bollinger_breakout` | Daily/intraday | Close above BB upper band + volume | Close below BB middle |
 | `vwap_reversion` | Daily/intraday | Price deviates from VWAP by N std devs + RSI | Returns to VWAP |
 | `bollinger_rsi_combo` | Daily/intraday | Price at/below BB lower AND RSI oversold | Price at/above BB middle OR RSI overbought |
