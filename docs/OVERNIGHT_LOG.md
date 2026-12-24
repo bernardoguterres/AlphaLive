@@ -3,7 +3,7 @@
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
 - **Status:** running (cut off by the usage limit from 04:45 to 05:42 UTC)
-- **Next:** section G: check `world.py` runs 6 (crash, with AlphaSignal) and 7 (outage, with AlphaSignal, fail policy closed). Handle the sixth independent review (`10c801e` to `27c5b6b`). Then full suites and `verify_ecosystem.py`, then H: every AlphaLab screen in a browser against the API and hand calculations.
+- **Next:** handle the seventh independent review (`9c6c70a`, `c8c40de`, `d2f9d71`), then `verify_ecosystem.py`, dashboard with missing prices (section H), README claims and scripts (section I), then property-based and mutation tests of the risk and order code.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -101,6 +101,19 @@ AlphaLive, after the third review and section B:
 69. **Daily summary** (low). A day whose only trade was a stop-loss said "Trades: 0", the win rate covered all days since the last restart, a restart forgot the trades of the day and sent the summary again, and a holiday showed "Start Equity: $0.00". Test: `test_daily_summary_counts_stops_and_survives_a_restart`. `27c5b6b`, `7ada5b3`.
 70. **Example settings** (medium). `.env.example` put the bot's memory of positions and orders into `/tmp`, which is emptied at a reboot, and sent a comment as the AlphaSignal key. AlphaLab's documented command for loading its file stopped halfway. AlphaLab's images could contain a local `.env`. Test: `test_example_env_file_loads_as_intended`. AlphaLive `1aa0519`, AlphaLab `883f2eb`.
 71. **axios** in AlphaLab's frontend updated for a published advisory. `9707570`.
+72. **An exit that fell on a day the bot was off never came** (high, money). A daily strategy is judged once, between 09:35 and 09:59, and most strategies report an exit only on the bar it falls on. If the bot was down in that window, or every attempt failed, the position stayed open until the next complete trade. Measured on real prices of 8 shares with the default settings: 39 such exits in four strategies were made up for after a median of 118 to 359 trading days, 14 never within the data. The bars that were missed are now judged first, oldest to newest, and an exit among them is sold at the next check; all 36 repeated cases sell on the next bar. A missed buy is not made up for. Tests: `test_missed_bars.py`. `9c6c70a`.
+73. **The holding limit of `rsi_mean_reversion` could fail to apply** (medium, money). With long limits the window of bars can tell another story than the real entry, and the limit's exit was lost (5 of 7 cases with 250 days; none with the default 40). It is now also counted from the real entry. `9c6c70a`.
+74. **A healthy position could be sold after a split** (medium, money; introduced tonight by `01dae9e`, found in review). When Alpaca sends no entry price, the recorded one is now used only if the share count is unchanged. `c8c40de`.
+75. **One slow pass could swallow the decision of the day** while the bot waited for a late price bar, without a message. `c8c40de`.
+76. **`/status` said trading was on** although one strategy had reached its own daily loss limit. `c8c40de`.
+77. **A close ordered in the evening was in no daily summary**; it now counts on the day it is filled. `c8c40de`.
+78. **Dashboard behind a proxy** that changes the host name: pause and resume were refused after `1ebc5a1`. `c8c40de`.
+79. **Nobody was told when AlphaSignal was down** (medium). A buy signal was dropped, or sent without the sentiment check, and only the log file said so. Each case now sends a message. `d2f9d71`.
+80. **Messages about sales that did not happen** (low): "Closed" for a position sold by hand or in a dry run, a wrong waiting time, "below peak 0.00". `ba6099c`.
+81. **AlphaLab left out the last requested day** (low), and refused good price bars because of rounding in the 15th digit. `7fea345`.
+82. **AlphaLab counted days without a position as a losing streak** (low). `763532b`.
+
+`c8c40de` holds five fixes although its message names one: an earlier commit was refused, and its changes went along with the next one. I do not rewrite pushed history.
 
 **Mistake made tonight and undone:** a test of the AlphaLab API overwrote your notification settings (`alphalab/backend/configs/app_settings.json`), and the file went out with `e0815b5`. `5fd9472` restores it exactly. No secret was involved.
 
@@ -132,6 +145,9 @@ AlphaLive, after the third review and section B:
   - Two undisturbed runs, and one with 58 hard kills at random moments: every trade equals AlphaLab's backtest except two. In those, AlphaLab was waiting after a stop-loss from before the start, which a fresh start cannot know (see known limits).
   - One with 61 broker outages of 1 to 15 minutes: same result, one such case.
   - One with AlphaSignal: three entries blocked, four allowed. All seven scores equal a recomputation from the news items. One stop was hit in the backtest only: slippage put its level 4 cents higher, and the day's low lay in between.
+  - Four more runs with AlphaSignal: 29 hard kills, broker outages, and AlphaSignal itself down on four days with fail policy "closed" and with "open". No violation; every gate decision equals a recomputation, and the fail policy did what it says.
+- **Real prices** (section D). Yahoo's daily prices 2015 to 2024 of 8 shares, fetched by AlphaLab's own code: 2,516 bars each. 59 runs with 1,479 trades are the same in AlphaLab and AlphaLive.
+- **AlphaLab in a browser** (section H). Every screen, tab and button, with real prices: single run, export, batch, walk-forward, heatmap, compare, saved runs, data and settings. One run was recomputed by hand to the cent, the downloaded export loads in AlphaLive, and wrong input is refused with a readable message.
 - **Clean installs** (section I). Each service installs with its own requirements only, on the Python version of its Dockerfile, and every module can be imported.
 - **Secrets in logs** (section I). Telegram, Alpaca and AlphaSignal clients made to fail in seven ways at DEBUG level: no token or key in the log.
 
@@ -145,6 +161,7 @@ AlphaLive, after the third review and section B:
 5. **The bear market filter now really works in all strategies, and AlphaLab does not know it.** Live will skip entries that the backtest took, above all in `rsi_mean_reversion` and `bollinger_rsi_combo`, which buy falling prices. Options: (a) keep it on, as `.env.example` documents, and accept fewer trades than the backtest; (b) set `ENABLE_BEAR_MARKET_FILTER=false` for the same trades as the backtest; (c) add the filter to AlphaLab. Recommendation: (a) now, because it only blocks entries, then (c), so that the exported results describe what runs.
 6. **A share count that differs from Alpaca's can only be cleared by selling.** After such a difference the bot stops new entries, as it should. The alert says to set `TRADING_PAUSED=false`, but that restarts the bot, which finds the same difference and stops again. A missing or an unknown position is taken over at a restart; a different count is not. Options: (a) keep it; (b) take over Alpaca's count at a restart, with an alert. Recommendation: (b). Not changed, because it loosens a safety stop.
 7. **"Test Alpaca" in AlphaLab checks the live account.** Your saved settings contain `"paper_trading": false`. The button only reads, but it will fail with paper keys.
+8. **AlphaLab ranks by a Sharpe ratio that punishes idle cash.** It subtracts 4% a year, while uninvested cash earns 0% in the simulation. With positions of 10% nearly every result is far below zero, and the order can be misleading: in a batch run MSFT (+0.49%, Sharpe -22) came last and AAPL (-0.06%, Sharpe -13) first. The optimizer uses the same ratio. This is documented in the result, and `sharpe_ratio_zero_rf` is already computed. Options: (a) keep it; (b) rank by `sharpe_ratio_zero_rf`; (c) let cash earn the risk-free rate. Recommendation: (b).
 
 ## Known limits, not changed
 
@@ -159,7 +176,8 @@ AlphaLive, after the third review and section B:
 - If Alpaca keeps answering 404 for a close it confirmed before, the ticker stays locked. This is reported hourly, but `release_quarantine.py` does not cover it.
 - A one-off exchange closure (day of mourning, storm) is not in the holiday calendar.
 
-- A restart right after a failed 15Min or 1Hour check loses the repeat of that one bar.
+- A bot that starts after 10:00 makes up for that day's missed exit the next morning, not the same day.
+- A crash in the second between recording a buy and sending it loses that buy: it is reported and not repeated that day. Seen once in 87 kills.
 - A new BUY signal clears a stored sell decision, also while paused: the strategy wants to hold what is held.
 - After a stored sell is carried out, a re-entry still waits for the configured cooldown.
 - Restoring the state file from its backup is logged, not alerted.
@@ -174,4 +192,4 @@ AlphaLive, after the third review and section B:
 - **Whether Alpaca's 15Min and 1Hour bars contain pre-market and after-hours trades.** Its documentation is blocked here. The code assumes 26 and 6 regular bars a day and does not filter. If they are included, RSI and Bollinger values of the three intraday production configs mix sessions. AlphaLab has no intraday interval, so these configs have no backtest from it either. Check with `scripts/paper_readonly_check.py` before using them.
 - Known remainder in order recovery: if Alpaca keeps answering 404 for an order it accepted, for longer than the next decision takes, the ledger can end up wrong. The 30-minute reconciliation then stops trading. Seen only with injected false 404s.
 - Anything at the real broker: fills, rejections, clock. Only the local simulator is used.
-- Real Yahoo prices (yfinance is blocked here), SEC filings (403 without a contact header) and the AlphaSignal reranker weights.
+- Yahoo's ticker check, which needs a login token (its prices are verified), SEC filings (403 without a contact header) and the AlphaSignal reranker weights.
