@@ -3,7 +3,7 @@
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
 - **Status:** running
-- **Next:** section B, AlphaLab rows B2, B4, B5, B6, B8, B14 and B19: recheck each by running it against current `alphalab`. Then resolve the second review of the order changes `d7e54b7`..`02ba72c` (sections A and C are otherwise done).
+- **Next:** section B, remaining AlphaLab rows B9, B16 and B26, then the AlphaSignal rows S3–S7 and S9–S13 (rerun each), L6, L13, L14, L15, dashboard pause/halt labels, direct Greenblatt import on daily bars. Resolve the review of `7f9e61d`, `4f0250c`, `da896a3`, `b448878`, `dbc6a48` when it reports.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -34,18 +34,43 @@ Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0
 13. **A lost state file meant a blank start** (medium). The backup next to it was ignored, which dropped the operator's pause, today's losses and trailing highs. Commit `b448878`.
 14. **No alert when a daily loss limit stops trading** (medium). Commit `dbc6a48`.
 
+15. **A live order disowned after an unrelated answer** (high, money). When the first answer to an order was lost and a retry got a 401 or 404, the order was booked as rejected although it was live at the broker. A 408 had the same effect. Now such an order stays "unknown" and is looked up. Test: `test_lost_order_is_recovered_whatever_the_answers_in_between`. Commit `4f0250c`.
+16. **A sell decision could still be lost** (high, money). My first version of the retry (item 9) gave up after four attempts, never repeated a SELL that was accepted and then cancelled, and could skip the next bar. A sell decision is now saved with the state and carried out until the position is gone, with alerts at the first and fourth attempt. Tests: `test_signal_check_retry.py`. Commit `7f9e61d`.
+17. **A stale re-entry block without a position** (low). A state file written by an older version could block entries of a stateful strategy. Commit `f8c41ee`.
+18. **A test that depended on machine speed** (tests only). With worker threads delayed by 30 ms, 21 tests in `test_main_helpers.py` failed. Commit `eed8acc`.
+
+AlphaLab:
+
+19. **Strategy parameters were not checked** (medium). Strings, NaN, negative windows and booleans gave a 500 or, worse, a normal-looking result. 57 parameters × 13 bad values: no 500 and no silent acceptance left. Commit `dd222eb`.
+20. **A parameter that did nothing** (medium). `rsi_simple` ignored its RSI period, so every "optimised" period was the 14-day one. `trend_adaptive_rsi` refused most trend windows. Commit `ae33d1d`.
+21. **Tickers, dates and capital unchecked on some endpoints** (low). Includes tracker B23: `BRK-B` and `^GSPC` are now accepted. Commit `0ebd67a`.
+22. **Open position missing from the trade figures** (tracker B8). Win rate and profit factor cover closed trades only; the number of open positions and their result are now reported next to them. Commit `ce2ef84`.
+23. **No warning for a run that is too short** (tracker B5, remainder). MA 50/200 on 65 bars returned 0 trades and 0% as if tested. Commit `dcb0105`.
+24. **Missing prices scored as 100% quality** (low). Commit `0b2e2a3`.
+25. **Backtest results kept in memory without limit** (tracker B22). Now the 100 most recent. Commit `0dfc3ad`.
+26. **A test read the developer's Alpaca keys** (tests only). Commit `cfb528c`.
+
 ## Checked, no bug found
 
 - Order lifecycle under random faults (delays, lost responses, 4xx/5xx, garbled answers, partial fills, cancels, restarts): 818 runs, and 533 runs with a concurrent sync thread, without a violation.
 - Splits 4:1, 1:10 and 3:2 on a held position: ledger, entry and trailing high are rescaled, no false exit.
 - Damaged state file (empty, truncated, not an object): restored from the backup, or startup refused with `PERSISTENT_STORAGE=true` and no backup.
 - Two daily-bar cases around holidays: the newest completed session is used.
+- After the changes above: 1,425 more order-fault runs and 247 simulated trading sessions with faults and restarts, without a duplicate buy, a short, a ledger difference or an unsold position.
+- AlphaLab single run, compare, batch and optimizer give identical returns and trade counts for all 9 strategies with the same settings (tracker B2, B6, B19).
+- VWAP reversion opens no longs from "exit short" (B4), one failed Yahoo request does not blacklist a ticker (B14), settings refuse `text/plain` (B21), the data page reports the dates really covered (B25), bar interval reaches the request (B18).
+- AlphaLab's tests make no outside connection (run behind a recording proxy).
 - Minimum hold of `greenblatt_weekly` (tracker X3): already fixed, it counts calendar weeks.
 
 ## Needs Bernardo
 
 1. **The daily loss limit counts realised losses only.** With an open loss of 7% and a 5% limit, new entries are still allowed. Options: (a) keep it, the stops cover open losses; (b) also block entries when the account is down by the limit since the morning. Recommendation: (b), because it only blocks entries.
 2. **A move of more than 20% skips the signal check for the day, sells included.** Bars are already split-adjusted, so a real crash is the likelier cause, and a one-bar exit is lost. Stops still work. Options: (a) keep it; (b) skip entries only. Recommendation: (b).
+
+## Known limits, not changed
+
+- Class shares (BRK.B) do not work end to end: Yahoo writes `BRK-B`, Alpaca `BRK.B`, and AlphaSignal accepts one to five letters only. No current config uses one.
+- Refused SELL orders count towards `max_trades_per_day`. This is on the cautious side, because sells are never blocked by that limit.
 
 ## Not verified
 

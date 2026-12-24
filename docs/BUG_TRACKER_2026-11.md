@@ -269,15 +269,15 @@ Also known, not code bugs: `.env` `ALPACA_BASE_URL` ends in `/v2` (doubles the p
 | ID | Severity | Bug | Where |
 |---|---|---|---|
 | ~~B1~~ FIXED (F14) | Wrong numbers | Test runs write synthetic prices into the real price cache under real keys (e.g. MSFT 2020–2024); a server started within 24h backtests fake data. 4 poisoned entries currently in `backend/data/cache` (all past expiry). | `tests/test_frontend_integration.py:20-55`, `cache_manager.py:57` |
-| B2 | Wrong numbers | Batch backtest silently ignores `max_drawdown_pct`/`drawdown_halt_enabled` (META Greenblatt: single 115% vs batch 25%) and reports raw orders as "trades". | `blueprints/backtest.py:403-433`, `validators.py:321`, `BatchBacktest.tsx:54-63` |
+| ~~B2~~ FIXED | Wrong numbers | (Rechecked 24 Dec: compare, batch and single runs agree.) Batch backtest silently ignores `max_drawdown_pct`/`drawdown_halt_enabled` (META Greenblatt: single 115% vs batch 25%) and reports raw orders as "trades". | `blueprints/backtest.py:403-433`, `validators.py:321`, `BatchBacktest.tsx:54-63` |
 | ~~B3~~ FIXED (F6) | Wrong money (live too) | MA crossover volume filter also blocks EXITS: a death cross on low volume is ignored (AAPL held through the 2022 bear market). Mirrored in AlphaLive. | `moving_average_crossover.py:96`, AlphaLive `signal_engine.py:458` |
-| B4 | Wrong numbers | VWAP reversion "exit short" emits BUY → opens real longs in the long-only engine (27/37 SPY buys). | `vwap_reversion.py:122-155` |
-| B5 | Misleading | Failed preconditions (missing column, too few bars) return `status: ok` with −100% return. | `engine.py:141-147` |
-| B6 | Wrong numbers | Compare / optimize / heatmap ignore the strategy's bar interval (weekly strategy run on daily bars). | `backtest.py:182,222,308` |
+| ~~B4~~ FIXED | Wrong numbers | (Rechecked 24 Dec: no short entries in a rerun.) VWAP reversion "exit short" emits BUY → opens real longs in the long-only engine (27/37 SPY buys). | `vwap_reversion.py:122-155` |
+| ~~B5~~ FIXED | Misleading | (Rechecked 24 Dec: error since AlphaLab #10; short runs now also warn, `dcb0105`.) Failed preconditions (missing column, too few bars) return `status: ok` with −100% return. | `engine.py:141-147` |
+| ~~B6~~ FIXED | Wrong numbers | (Rechecked 24 Dec: interval reaches every endpoint.) Compare / optimize / heatmap ignore the strategy's bar interval (weekly strategy run on daily bars). | `backtest.py:182,222,308` |
 | ~~B7~~ FIXED (F30) | Wrong live config | A monthly backtest exports as `timeframe: 1Day`. | `helpers.py:47,164` |
-| B8 | Misleading | Open positions at the end of a run are excluded from win rate / profit factor without saying so (META PF 2.0 vs 9.34). | `metrics.py` (`include_open_trades` unused) |
+| ~~B8~~ FIXED | Misleading | (Rechecked 24 Dec: open position reported separately, `ce2ef84`.) Open positions at the end of a run are excluded from win rate / profit factor without saying so (META PF 2.0 vs 9.34). | `metrics.py` (`include_open_trades` unused) |
 | B9 | Research-only | `PortfolioConstructor._run_dynamic` ranks and fills on the same close. | `portfolio_constructor.py` |
-| B10 | Robustness | String/float window params → 500; `monte_carlo_runs` accepts negatives / unbounded. | validators |
+| ~~B10~~ FIXED | Robustness | (Rechecked 24 Dec: `dd222eb`, `0ebd67a`.) String/float window params → 500; `monte_carlo_runs` accepts negatives / unbounded. | validators |
 
 ### AlphaLab API + UI, wave 2 (repros: `scratchpad/wave2_lab_ui/`)
 
@@ -286,18 +286,18 @@ Also known, not code bugs: `.env` `ALPACA_BASE_URL` ends in `/v2` (doubles the p
 | ~~B11~~ FIXED (F15) | High (crash) | Data page goes blank (whole app unmounts) on any per-ticker fetch error: `errors` items are `{ticker, error}` objects passed to `toast.error`. Same root cause shows "[object Object]" on Backtest. | `DataManager.tsx:55`, `Backtest.tsx:99`, `types/index.ts:259` |
 | ~~B12~~ FIXED (F16) | High (wrong numbers) | Trade table pairs one buy with one sell instead of backend FIFO-by-quantity: rsi_simple table sum −$27,319 vs backend +$1,151. | `utils/tradePairing.ts:15-37` |
 | ~~B13~~ FIXED (F17) | High (wrong numbers) | Monthly heatmap measures each month first→last point, losing the gap from the previous month-end (2021 shows +1.06% vs actual −7.53%); local-time date getters shift months in US timezones. | `MonthlyReturnsHeatmap.tsx:10-19` |
-| B14 | Med-High | One transient yfinance error marks a ticker invalid until the server restarts. | `fetcher.py:193-196` |
-| B15 | Medium | Cache hits always report quality 1.0, so Data-page Refresh is a no-op showing 100%; scores keyed by ticker only. | `fetcher.py:78-82,346`, `DataManager.tsx:219` |
+| ~~B14~~ FIXED | Med-High | (Rechecked 24 Dec: rerun: the second request succeeds.) One transient yfinance error marks a ticker invalid until the server restarts. | `fetcher.py:193-196` |
+| ~~B15~~ FIXED | Medium | (Rechecked 24 Dec: AlphaLab #9; missing prices now lower the score, `0b2e2a3`.) Cache hits always report quality 1.0, so Data-page Refresh is a no-op showing 100%; scores keyed by ticker only. | `fetcher.py:78-82,346`, `DataManager.tsx:219` |
 | B16 | Medium | Saving to full or unavailable browser storage now reports the failure and preserves results and existing history (AlphaLab #35). The application still lacks history deletion controls. | `backtestStore.ts`, Overview |
-| B17 | Medium | Batch export labels results with whatever strategy is selected now, not the one that ran. | `BatchBacktest.tsx:72-76` |
-| B18 | Medium | The Interval select never reaches the backtest request; the quality check ignores interval. | `Backtest.tsx:102-114,132` |
-| B19 | Medium | Optimizer ignores risk settings and the drawdown halt and counts orders as trades (+6.99%/134 vs single run +1.15%/63). | `parameter_optimizer.py:93-119` |
-| B20 | Medium (DoS) | Unbounded optimize grid (300k combos accepted); heatmap `np.arange` runs before the cell cap (step=0 → 500); compare accepts 40 duplicates. | `parameter_optimizer.py:46`, `backtest.py:247` |
-| B21 | Med-Low (security) | Settings accept `text/plain` JSON, so a cross-site form POST changes settings without a CORS preflight (`paper_trading: false` written). | settings blueprint `get_json(force=True)` |
-| B22 | Low-Med | `_results_store` grows without eviction; runs reopened from history 404 on export after a restart. | results store |
-| B23 | Low | Data fetch rejects tickers like BRK-B (`isalpha()`), failing the whole batch. | `validators.py:25` |
+| ~~B17~~ FIXED | Medium | (Rechecked 24 Dec: AlphaLab #9.) Batch export labels results with whatever strategy is selected now, not the one that ran. | `BatchBacktest.tsx:72-76` |
+| ~~B18~~ FIXED | Medium | (Rechecked 24 Dec: AlphaLab #8.) The Interval select never reaches the backtest request; the quality check ignores interval. | `Backtest.tsx:102-114,132` |
+| ~~B19~~ FIXED | Medium | (Rechecked 24 Dec: optimizer equals the single run for all 9 strategies.) Optimizer ignores risk settings and the drawdown halt and counts orders as trades (+6.99%/134 vs single run +1.15%/63). | `parameter_optimizer.py:93-119` |
+| ~~B20~~ FIXED | Medium (DoS) | (Rechecked 24 Dec: grid and heatmap are capped, duplicates run once, `0ebd67a`.) Unbounded optimize grid (300k combos accepted); heatmap `np.arange` runs before the cell cap (step=0 → 500); compare accepts 40 duplicates. | `parameter_optimizer.py:46`, `backtest.py:247` |
+| ~~B21~~ FIXED | Med-Low (security) | (Rechecked 24 Dec: rerun: 415.) Settings accept `text/plain` JSON, so a cross-site form POST changes settings without a CORS preflight (`paper_trading: false` written). | settings blueprint `get_json(force=True)` |
+| ~~B22~~ FIXED | Low-Med | (Rechecked 24 Dec: 100 most recent runs kept, `0dfc3ad`; a run from before a restart must be run again to export.) `_results_store` grows without eviction; runs reopened from history 404 on export after a restart. | results store |
+| ~~B23~~ FIXED | Low | (Rechecked 24 Dec: `0ebd67a`.) Data fetch rejects tickers like BRK-B (`isalpha()`), failing the whole batch. | `validators.py:25` |
 | ~~B24~~ FIXED (F26) | Low | Catch-all handler turns 400/405 (bad JSON, invalid dates) into 500 "Internal server error". | `routes.py:59` |
-| B25 | Low | Data page "Coverage" column shows the requested range, not the dates the data actually covers. | Data page |
+| ~~B25~~ FIXED | Low | (Rechecked 24 Dec: rerun: real dates reported.) Data page "Coverage" column shows the requested range, not the dates the data actually covers. | Data page |
 | B26 | Low | Strategy parameter summary line omits the re-entry setting. | strategy params summary |
 
 ## OPEN — AlphaLab ↔ AlphaLive boundary (repros: `scratchpad/wave2_crossrepo/`)
@@ -309,7 +309,7 @@ Real AlphaLab exports loaded through AlphaLive's loader on the SPY/MSFT fixtures
 | ~~X1~~ FIXED (F28) | High | After a stop-loss/take-profit exit, AlphaLive marks stateful strategies flat and re-buys on the next oversold bar; AlphaLab's strategy never learns of risk exits and waits for its own exit. `trend_adaptive_rsi` SPY: 4 round trips in AlphaLab vs 14 live; `bollinger_rsi_combo` SPY 10 vs 13. Also affects `greenblatt_weekly`. | AlphaLab `engine.py:150,385`; AlphaLive `main.py:1041` |
 | ~~X2~~ FIXED (F27) | High | Stops are checked on the daily close in AlphaLab but on live prices every 5 min in AlphaLive (trailing high too): 23 of 53 round trips exit differently, ~7 change from win to loss. | AlphaLab `portfolio.py:262,288`; AlphaLive `main.py:1000` |
 | ~~X3~~ FIXED | Med-Low | (Rechecked 24 Dec: holds are counted in calendar weeks.) `greenblatt_weekly` minimum hold is one week too long live (entry timestamp booked at fill time, elapsed days floored), so optional exits fire a week late or are lost. | AlphaLive `state.py:572,599` |
-| X4 | Low | `greenblatt_weekly` can be exported on daily bars via the API; AlphaLive then treats `min_hold_bars` 52 as weeks. | AlphaLab `_resolve_interval`; AlphaLive `main.py:283` |
+| ~~X4~~ FIXED | Low | (Rechecked 24 Dec: AlphaLab refuses the export.) `greenblatt_weekly` can be exported on daily bars via the API; AlphaLive then treats `min_hold_bars` 52 as weeks. | AlphaLab `_resolve_interval`; AlphaLive `main.py:283` |
 
 ## OPEN — AlphaSignal (repros: `scratchpad/audit_alphasignal/`)
 
