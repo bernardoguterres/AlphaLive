@@ -102,15 +102,20 @@ def _from_another_site(headers) -> bool:
     the saved password to it by itself, so the password is no protection."""
     origin = headers.get("origin")
     # Sec-Fetch-Site: set by the browser on https and localhost, not by a page.
-    if origin is None or headers.get("sec-fetch-site") == "same-origin":
+    site = headers.get("sec-fetch-site")
+    if origin is None or site == "same-origin":
         return False
+    if site:
+        return True
 
     # A proxy may change Host. Another website cannot add X-Forwarded-Host
     # without asking this server first (CORS), which never agrees.
     def plain(host):
         return re.sub(r":(80|443)$", "", host.strip().lower())
 
-    hosts = (headers.get("host", ""), headers.get("x-forwarded-host", ""))
+    # Each proxy in a row adds a name to X-Forwarded-Host.
+    hosts = [headers.get("host", "")]
+    hosts += headers.get("x-forwarded-host", "").split(",")
     netloc = plain(origin.partition("://")[2])
     return not netloc or netloc not in map(plain, hosts)
 

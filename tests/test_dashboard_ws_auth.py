@@ -157,6 +157,18 @@ def test_other_websites_cannot_read_the_account_feed(client_no_password, origin)
         ({"Origin": "https://evil.dash.example", "Sec-Fetch-Site": "same-site"}, 403),
         ({"Origin": "http://testserver:99999"}, 403),
         ({"Origin": "http://[broken"}, 403),
+        # Same name, but http page and https dashboard: another site after all.
+        ({"Origin": "http://testserver", "Sec-Fetch-Site": "cross-site"}, 403),
+        ({"Origin": "http://testserver", "Sec-Fetch-Site": "none"}, 403),
+        # Two proxies in a row: the browser asked for the first name.
+        (
+            {"Origin": "https://dash.example", "X-Forwarded-Host": "dash.example, b"},
+            200,
+        ),
+        (
+            {"Origin": "https://evil.example", "X-Forwarded-Host": "dash.example, b"},
+            403,
+        ),
     ],
 )
 def test_page_behind_a_proxy_that_changes_the_host(
