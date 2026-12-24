@@ -28,8 +28,30 @@ from typing import Dict, List
 
 import pandas as pd
 
+from alphalive.data.market_data import MarketDataFetcher
+
 logger = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
+CHECK_TIME = pd.Timedelta(hours=9, minutes=35)
+
+
+def _monday(day) -> pd.Timestamp:
+    day = pd.Timestamp(day).normalize()
+    return day - pd.Timedelta(days=day.weekday())
+
+
+class _BarsAsOf:
+    """The bar source of a signal check, as it was at one moment in the past."""
+
+    def __init__(self, daily: pd.DataFrame, now: pd.Timestamp):
+        self.daily = daily
+        self.now = now
+
+    def get_latest_bars(self, ticker, timeframe, lookback_bars):
+        bars = self.daily
+        if timeframe == "1Week":
+            bars = MarketDataFetcher._resample_to_weekly(self, bars, as_of=self.now)
+        return bars.tail(lookback_bars)
 
 
 class ReplaySimulator:
@@ -94,6 +116,8 @@ class ReplaySimulator:
 
         # Position tracking
         self.positions = {}  # {ticker: {"qty": int, "entry_price": float, "side": str}}
+        self._entry_dates = {}  # {ticker: date of the last entry}, kept after an exit
+        self._checked_weeks = {}  # {ticker: Monday of the last weekly check}
 
         logger.info(f"ReplaySimulator initialized for {start_date} to {end_date}")
 
@@ -125,9 +149,12 @@ class ReplaySimulator:
 
             logger.info(f"Loaded {len(df)} bars for {ticker}")
 
-        # Extract trading days (days when market was open)
-        first_ticker = self.tickers[0]
-        self.trading_days = self.historical_data[first_ticker].index.tolist()
+        # Days on which at least one ticker has a bar. A ticker can start later
+        # or miss a day.
+        days = set()
+        for df in self.historical_data.values():
+            days.update(df.index)
+        self.trading_days = sorted(days)
 
         logger.info("=" * 80)
         logger.info(f"Loaded {len(self.trading_days)} trading days")
@@ -177,20 +204,49 @@ class ReplaySimulator:
         logger.info(f"{date_str} ({day_name})")
         logger.info("=" * 80)
 
+        # The live bot's own window and evaluation, so that both decide alike.
+        from alphalive.main import _evaluate_runtime_signal, _signal_lookback
+
         # For each strategy
         for config in strategy_configs:
             ticker = config.ticker
+            if current_date not in self.historical_data[ticker].index:
+                continue
+            signal_engine = signal_engines[ticker]
+
+            # As in the main loop: what counts is the position that exists, not
+            # one the engine asked for.
+            held = self.positions.get(ticker)
+            signal_engine.sync_position(
+                held is not None, held["entry_price"] if held else 0.0
+            )
 
             # Get historical bars UP TO this date (not including today)
-            bars = self._get_bars_up_to_date(ticker, current_date, lookback_bars=250)
+            history = self._get_bars_up_to_date(
+                ticker, current_date, lookback_bars=len(self.historical_data[ticker])
+            )
 
-            if len(bars) < 50:
+            if len(history) < 50:
                 logger.warning(f"Insufficient data for {ticker} (need warmup period)")
                 continue
 
+            if config.timeframe == "1Week":
+                monday = _monday(current_date)
+                if self._checked_weeks.get(ticker) == monday:
+                    self._check_protective_exit(
+                        ticker, current_date, signal_engine, risk_managers, notifier
+                    )
+                    continue
+                self._checked_weeks[ticker] = monday
+
             # Generate signal
-            signal_engine = signal_engines[ticker]
-            signal = signal_engine.generate_signal(bars)
+            source = _BarsAsOf(history, current_date.normalize() + CHECK_TIME)
+            bars = source.get_latest_bars(
+                ticker, config.timeframe, _signal_lookback(config, 250)
+            )
+            _, signal = _evaluate_runtime_signal(
+                config, source, bars, signal_engine.generate_signal
+            )
 
             if not signal.get("warmup_complete", True):
                 logger.warning(f"Warmup not complete for {ticker}")
@@ -205,30 +261,14 @@ class ReplaySimulator:
             current_price = self.historical_data[ticker].loc[current_date]["open"]
 
             # Check exits first (if we have a position)
-            if ticker in self.positions:
-                self._check_exit(
-                    ticker=ticker,
-                    current_date=current_date,
-                    current_price=current_price,
-                    risk_manager=risk_managers[ticker],
-                    notifier=notifier,
-                )
-                if ticker not in self.positions:
-                    # Protective exit at today's open: opens the opt-in
-                    # ma_crossover re-entry window, as main.py does live.
-                    # Replay decides it from information available after the
-                    # previous close (AlphaLab: exit decided on bar t = D-1,
-                    # filled at D's open), so stamp it just before today's
-                    # bar - today's bar then counts as the first bar after.
-                    # Stateful strategies keep their own position state until
-                    # their own exit, so no re-entry before then.
-                    signal_engine.on_protective_exit(
-                        pd.Timestamp(current_date).normalize() - pd.Timedelta(seconds=1),
-                        confirmed_flat=True,
-                    )
+            self._check_protective_exit(
+                ticker, current_date, signal_engine, risk_managers, notifier
+            )
 
-            # Execute entry signal if BUY and no position
-            if signal["signal"] == "BUY" and ticker not in self.positions:
+            # Execute entry signal if BUY and no position. A position that was
+            # stopped out at this very price is not bought straight back: live,
+            # the check still finds it open.
+            if signal["signal"] == "BUY" and held is None:
                 self._execute_entry(
                     ticker=ticker,
                     signal=signal,
@@ -258,6 +298,32 @@ class ReplaySimulator:
         # Sleep if speed multiplier set
         if self.speed_multiplier > 0:
             time.sleep(self.speed_multiplier)
+
+    def _check_protective_exit(
+        self, ticker, current_date, signal_engine, risk_managers, notifier
+    ):
+        """Stop-loss, take-profit and trailing stop at today's open."""
+        if ticker not in self.positions:
+            return
+        self._check_exit(
+            ticker=ticker,
+            current_date=current_date,
+            current_price=self.historical_data[ticker].loc[current_date]["open"],
+            risk_manager=risk_managers[ticker],
+            notifier=notifier,
+        )
+        if ticker not in self.positions:
+            # Protective exit at today's open: opens the opt-in ma_crossover
+            # re-entry window, as main.py does live. Replay decides it from
+            # information available after the previous close (AlphaLab: exit
+            # decided on bar t = D-1, filled at D's open), so stamp it just
+            # before today's bar - today's bar then counts as the first bar
+            # after. Stateful strategies keep their own position state until
+            # their own exit, so no re-entry before then.
+            signal_engine.on_protective_exit(
+                pd.Timestamp(current_date).normalize() - pd.Timedelta(seconds=1),
+                confirmed_flat=True,
+            )
 
     def _execute_entry(
         self,
@@ -309,6 +375,7 @@ class ReplaySimulator:
             "entry_date": current_date,
             "side": side,
         }
+        self._entry_dates[ticker] = current_date
 
         # Record trade
         self.results["trades"].append(
@@ -479,6 +546,13 @@ class ReplaySimulator:
 
         Steps through each trading day and simulates trading.
         """
+        for config in strategy_configs:
+            if config.timeframe not in ("1Day", "1Week"):
+                raise ValueError(
+                    f"Replay steps through daily bars. It cannot replay "
+                    f"{config.strategy.name}/{config.ticker}, which trades on "
+                    f"{config.timeframe} bars."
+                )
         # Load all historical data first
         self._load_historical_data()
 
@@ -500,6 +574,13 @@ class ReplaySimulator:
                     f"\n[{i}/{len(self.trading_days)}] Progress: {(i/len(self.trading_days)*100):.1f}%"
                 )
 
+            # The live check reads today's date and the bot's own entries.
+            for config in strategy_configs:
+                if config.strategy.name == "greenblatt_weekly":
+                    self._count_hold_in_replay(
+                        config, signal_engines[config.ticker], trading_day
+                    )
+
             self._simulate_trading_day(
                 current_date=trading_day,
                 strategy_configs=strategy_configs,
@@ -511,6 +592,14 @@ class ReplaySimulator:
         # Final summary
         self._send_final_summary(notifier)
 
+    def _count_hold_in_replay(self, config, signal_engine, today):
+        entered = self._entry_dates.get(config.ticker)
+        weeks = (
+            (_monday(today) - _monday(entered)).days // 7 if entered is not None else None
+        )
+        minimum = config.strategy.parameters.get("min_hold_bars", 52)
+        signal_engine.min_hold_checker = lambda: weeks is None or weeks >= minimum
+
     def _send_final_summary(self, notifier):
         """Send final results summary."""
 
@@ -519,10 +608,15 @@ class ReplaySimulator:
         wins = self.results["wins"]
         losses = self.results["losses"]
 
-        if total_trades > 0:
-            win_rate = (wins / total_trades) * 100
-        else:
-            win_rate = 0.0
+        # A position that is still open has not won or lost yet.
+        win_rate = wins / (wins + losses) * 100 if wins + losses else 0.0
+        still_open = []
+        for ticker, position in self.positions.items():
+            last = float(self.historical_data[ticker]["close"].iloc[-1])
+            value = (last - position["entry_price"]) * position["qty"]
+            still_open.append(
+                f"{position['qty']:g} {ticker}, ${value:,.2f} unrealized at ${last:.2f}"
+            )
 
         logger.info("")
         logger.info("=" * 80)
@@ -535,7 +629,9 @@ class ReplaySimulator:
         logger.info(f"Total Trades: {total_trades}")
         logger.info(f"Wins: {wins} | Losses: {losses}")
         logger.info(f"Win Rate: {win_rate:.1f}%")
-        logger.info(f"Total P&L: ${total_pnl:,.2f}")
+        logger.info(f"Total P&L: ${total_pnl:,.2f} (closed trades)")
+        for line in still_open:
+            logger.info(f"Still open: {line}")
         logger.info("=" * 80)
 
         summary_text = (
@@ -545,7 +641,9 @@ class ReplaySimulator:
             f"<b>Total Trades:</b> {total_trades}\n"
             f"<b>Wins:</b> {wins} | <b>Losses:</b> {losses}\n"
             f"<b>Win Rate:</b> {win_rate:.1f}%\n"
-            f"<b>Total P&L:</b> ${total_pnl:,.2f}\n\n"
+            f"<b>Total P&L:</b> ${total_pnl:,.2f} (closed trades)\n"
+            + "".join(f"<b>Still open:</b> {line}\n" for line in still_open)
+            + "\n"
         )
 
         if len(self.results["trades"]) > 0:

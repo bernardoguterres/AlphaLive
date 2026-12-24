@@ -57,6 +57,9 @@ def simulator(broker):
 def strategy_config():
     cfg = Mock()
     cfg.ticker = "AAPL"
+    cfg.timeframe = "1Day"
+    cfg.strategy.name = "test"
+    cfg.strategy.parameters = {}
     return cfg
 
 

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
 from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.data.enums import Adjustment
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
@@ -551,8 +552,14 @@ class AlpacaBroker(BaseBroker):
                 raise ValueError(f"Unsupported timeframe: {timeframe}")
 
             # Create request
+            # Adjusted as in the live signal checks: an unadjusted split looks
+            # like a crash and sets off the stop-loss.
             request = StockBarsRequest(
-                symbol_or_symbols=symbol, timeframe=tf, start=start, end=end
+                symbol_or_symbols=symbol,
+                timeframe=tf,
+                start=start,
+                end=end,
+                adjustment=Adjustment.ALL,
             )
 
             logger.info(
