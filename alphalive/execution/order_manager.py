@@ -841,7 +841,10 @@ class OrderManager:
             )
             if fill is None:
                 return None
-            self.risk.record_fill_result(fill)
+            # A manager can follow up the order of a ticker without a strategy;
+            # its result must not replace the counters of its own ticker.
+            if fill["ticker"] == self.config.ticker:
+                self.risk.record_fill_result(fill)
         # Global stats count completed round trips, not individual fill reports.
         if fill.get("round_trip_closed"):
             self._alerted_at.clear()  # problems of the next position are new ones

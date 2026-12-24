@@ -7,6 +7,7 @@ inherited them and was sold on the first exit check ("Trailing stop hit
 """
 
 import json
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -330,3 +331,36 @@ def test_sale_of_a_position_without_a_strategy_is_followed_up(sim, tmp_path, res
     M._warn_about_unmanaged(oms, state, n)
     M._run_position_reconciliation(broker, oms, _AppCfg, n, state)
     assert n.msgs == []
+
+
+def test_sale_without_a_strategy_leaves_the_counters_of_the_first_one(sim, tmp_path):
+    """The first manager books it. Its own daily loss was replaced by the result
+    of the other ticker, and a strategy at its loss limit could buy again."""
+    broker, state, g, n, oms, engs = _stack(sim, tmp_path / "state.json")
+    risk = oms["AAPL"].risk
+    _ctl(sim, "price", symbol="MSFT", price=10.0)
+    broker.place_market_order("MSFT", 10, "buy", client_order_id="manual-1")
+    _ctl(sim, "fill", client_order_id="manual-1", qty=10, price=10.0)
+    M._sync_position_ledger(broker, state, n)
+    qty = _buy(sim, oms["AAPL"], 100.0)
+    oms["AAPL"].close_position("AAPL", reason="stop loss")
+    _ctl(sim, "fill", client_order_id=sim.client_ids()[-1], qty=qty, price=90.0)
+    M._sync_orders(oms, state)
+    before = risk.daily_pnl, risk.consecutive_losses
+    assert before == (-10.0 * qty, 1)
+
+    oms["AAPL"].close_position("MSFT", reason="/close_all")
+    _ctl(sim, "fill", client_order_id=sim.client_ids()[-1], qty=10, price=10.5)
+    M._sync_orders(oms, state)
+    assert "MSFT" not in state.get_open_positions()
+    assert (risk.daily_pnl, risk.consecutive_losses) == before
+    assert risk.can_trade("AAPL", "BUY", 1000.0, 0, 0)[0] is False
+
+
+def test_one_failing_ticker_does_not_stop_the_order_sync_of_the_others(tmp_path):
+    broken, working = Mock(), Mock()
+    broken.sync_open_intents.side_effect = ConnectionError("down")
+    working.sync_open_intents.return_value = [{"intent_id": "1"}]
+    state = BotState(str(tmp_path / "s.json"))
+    results = M._sync_orders({"AAPL": broken, "MSFT": working}, state)
+    assert results == [("MSFT", [{"intent_id": "1"}])]
