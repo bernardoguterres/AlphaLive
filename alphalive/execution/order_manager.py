@@ -832,7 +832,10 @@ class OrderManager:
                     side=fill["side"] if fill["side"] != "CLOSE" else "SELL",
                     qty=fill["delta_qty"],
                     price=fill["delta_price"],
-                    reason=f"broker-confirmed fill (intent {intent['intent_id'][:8]})",
+                    reason=(
+                        f"{intent.get('signal_reason') or 'order'} - confirmed by "
+                        f"the broker (intent {intent['intent_id'][:8]})"
+                    ),
                 )
             except Exception as e:  # notifications must never break booking
                 logger.warning(f"Fill notification failed: {e}")
@@ -2050,6 +2053,7 @@ class OrderManager:
                     qty=qty,
                     order_type="market",
                     strategy_name=self.config.strategy.name,
+                    signal_reason=reason,
                 )
                 self.state.update_submission_intent(
                     intent["intent_id"], status=INTENT_SUBMITTING

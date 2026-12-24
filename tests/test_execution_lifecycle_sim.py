@@ -2122,3 +2122,82 @@ def test_failed_bookkeeping_cannot_overwrite_newer_fill(sim, tmp_path, monkeypat
     assert (
         restored.get_submission_intent(intent["intent_id"])["status"] == "filled"
     ), result
+
+
+def _held(sim, tmp_path):
+    """100 AAPL bought at 100 and booked, ready for an exit check at 50."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.notifier = Mock()
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    om.notifier.reset_mock()
+    market_data = Mock()
+    market_data.get_current_price.return_value = 50.0
+    return om, rm, state, market_data
+
+
+def _exit_check(om, rm, state, market_data, others=None):
+    notifier = Mock()
+    main._run_exit_checks(
+        om.broker,
+        market_data,
+        {"AAPL": om, **(others or {})},
+        state,
+        Mock(dry_run=False),
+        notifier,
+        rm.global_risk,
+    )
+    return notifier
+
+
+def _sells(sim):
+    return [o for o in sim.state.orders.values() if o["side"] == "sell"]
+
+
+def test_holding_without_a_price_does_not_disable_other_stops(sim, tmp_path):
+    """Alpaca sends null prices for a holding it cannot price. The bot does not
+    even manage ZZZZ here, yet it used to make every position unreadable."""
+    om, rm, state, market_data = _held(sim, tmp_path)
+    sim.state.positions["ZZZZ"] = {"qty": 5.0, "avg": 10.0}
+    sim.state.prices["ZZZZ"] = None
+    unpriced = {p.symbol: p for p in om.broker.get_all_positions()}["ZZZZ"]
+    assert unpriced.qty == 5.0 and unpriced.current_price is None
+
+    _exit_check(om, rm, state, market_data)
+    assert len(_sells(sim)) == 1
+
+
+def test_error_on_one_position_does_not_disable_other_stops(sim, tmp_path):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    sim.state.positions = {
+        "BAD": {"qty": 5.0, "avg": 10.0},
+        **sim.state.positions,
+    }
+    broken = Mock()
+    broken.check_exits.side_effect = ValueError("bad state")
+    notifier = _exit_check(om, rm, state, market_data, {"BAD": broken})
+    assert len(_sells(sim)) == 1
+    assert "BAD" in notifier.send_error_alert.call_args[0][0]
+
+
+def test_managed_position_without_any_price_is_reported(sim, tmp_path):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    sim.state.prices["AAPL"] = None
+    market_data.get_current_price.side_effect = RuntimeError("no trade")
+    notifier = _exit_check(om, rm, state, market_data)
+    assert _sells(sim) == []
+    assert "not checked" in notifier.send_error_alert.call_args[0][0]
+
+
+def test_fill_message_of_a_late_protective_close_says_why(sim, tmp_path):
+    om, rm, state, market_data = _held(sim, tmp_path)
+    notifier = _exit_check(om, rm, state, market_data)
+    notifier.send_alert.assert_not_called()  # not closed yet
+    om.notifier.send_trade_notification.assert_not_called()
+
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=50.0)
+    om.sync_open_intents()
+    sent = om.notifier.send_trade_notification.call_args.kwargs
+    assert sent["side"] == "SELL" and sent["qty"] == 100.0
+    assert "Stop loss hit" in sent["reason"]
