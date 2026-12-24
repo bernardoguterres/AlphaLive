@@ -381,6 +381,37 @@ def test_504_after_acceptance_is_not_hidden_by_the_sdk(sim, tmp_path, no_backoff
     assert state.list_open_intents()[0]["status"] == "submitted"
 
 
+@pytest.mark.parametrize("answer", [400, 401, 404, 408])
+def test_lost_order_is_recovered_whatever_the_answers_in_between(
+    sim, tmp_path, no_backoff, answer
+):
+    """The order went through but its answer was lost, the next attempt got an
+    answer that says nothing about it, and the one after was refused. The order
+    was then booked as rejected although it was live."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    drop_next_order_response(sim)
+    refuse_orders(sim, "unhelpful answer", status=answer)
+    refuse_orders(sim, "insufficient buying power", status=403)
+    assert submit(om, BUY)["status"] == "success"
+    assert len(sim.client_ids()) == 1
+    assert state.list_open_intents()[0]["status"] == "submitted"
+
+
+def test_408_after_acceptance_is_not_a_refusal(sim, tmp_path, no_backoff):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    ctl(
+        sim,
+        "fault",
+        path="/v2/orders",
+        method="POST",
+        mode="accept_then_error",
+        status=408,
+    )
+    refuse_orders(sim, "insufficient buying power", status=403)
+    assert submit(om, BUY)["status"] == "success"
+    assert state.list_open_intents()[0]["status"] == "submitted"
+
+
 def test_recovered_close_that_already_died_is_an_error(sim, tmp_path, no_backoff):
     om, rm, state = build(sim, tmp_path / "s.json")
     submit(om, BUY)

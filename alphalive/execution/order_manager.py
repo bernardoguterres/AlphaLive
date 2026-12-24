@@ -1469,7 +1469,12 @@ class OrderManager:
         except Exception as e:
             status = getattr(e, "status_code", None)
             if status not in (403, 409, 422):
-                if status is None or status >= 500:
+                if (
+                    status is None
+                    or status == 408  # the server gave up waiting, not a refusal
+                    or status >= 500
+                    or getattr(e, "earlier_attempt_unknown", False)
+                ):
                     attempt_state["unknown"] = True
                 raise
             id_taken = status == 409 or "client_order_id" in str(e).lower()

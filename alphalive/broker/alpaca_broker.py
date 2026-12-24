@@ -778,7 +778,8 @@ class AlpacaBroker(BaseBroker):
 
         def classify(e: Exception) -> RetryOutcome:
             nonlocal unknown_attempt
-            if isinstance(e, APIError) and (e.status_code or 500) < 500:
+            answered = isinstance(e, APIError) and (e.status_code or 500) < 500
+            if answered and e.status_code != 408:
                 e.earlier_attempt_unknown = unknown_attempt
             else:
                 unknown_attempt = True
