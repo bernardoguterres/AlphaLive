@@ -296,8 +296,9 @@ class BotState:
         Load state from file.
 
         Returns:
-            Dictionary with state data. If the file doesn't exist, returns
-            default state. If it's corrupted, attempts recovery from the
+            Dictionary with state data. If neither the file nor its backup
+            exists, returns default state. If the file is missing next to a
+            backup, or corrupted, attempts recovery from the
             rolling backup (see save()) before falling back to defaults -
             and refuses to fall back silently when PERSISTENT_STORAGE=true
             signals that durable state was expected (see
@@ -313,6 +314,14 @@ class BotState:
             with open(self.state_file, "r") as f:
                 raw = f.read()
         except FileNotFoundError:
+            if os.path.exists(f"{self.state_file}.bak"):
+                # Every save writes the state file first and its backup second,
+                # so a backup alone means the state file was lost. A blank
+                # start would drop an operator pause, today's losses and the
+                # trailing-stop highs.
+                return self._handle_unreadable_state(
+                    "missing (to start fresh on purpose, delete its .bak too)"
+                )
             logger.info(f"State file not found at {self.state_file}, using defaults")
             return self._default_state()
         except Exception as e:

@@ -190,3 +190,27 @@ def test_min_hold_uses_et_week_boundaries(
     state = BotState(temp_state_file)
     state.state["entry_timestamps"] = {"AAPL": filled_at}
     assert state.is_min_hold_met("AAPL", min_hold_weeks=1) is expected
+
+
+@pytest.mark.parametrize("persistent", ["true", "false"])
+def test_lost_state_file_is_restored_from_its_backup(tmp_path, monkeypatch, persistent):
+    """A missing state file next to a valid backup is a lost file, not a first
+    start: the operator's pause and the stop levels must survive."""
+    monkeypatch.setenv("PERSISTENT_STORAGE", persistent)
+    path = tmp_path / "state.json"
+    state = BotState(str(path))
+    state.record_position_open("AAPL", 100, 100.0)
+    state.set_position_high("AAPL", 130.0)
+    state.set_telegram_pause(True, "operator")
+    state.close()
+    path.unlink()
+
+    restored = BotState(str(path))
+    assert restored.get_telegram_pause()
+    assert restored.get_position_high("AAPL") == 130.0
+    assert restored.get_open_positions()["AAPL"]["qty"] == 100
+
+
+def test_first_start_without_backup_uses_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("PERSISTENT_STORAGE", "true")
+    assert BotState(str(tmp_path / "state.json")).get_open_positions() == {}
