@@ -246,7 +246,7 @@ Both audit waves are complete (first wave: one agent per repo; second wave: cros
 | ~~L3~~ FIXED (F8) | Silent stop | Max-trades and API-budget emergency halts set the manual-pause flag; neither the next day's reset nor `/resume` clears it (`/resume` replies "Trading Resumed" but BUYs stay blocked). Only a restart clears it. | `risk_manager.py:758,775`, `telegram_commands.py:447-450` |
 | ~~L4~~ FIXED (F11) | Risk miscount | `portfolio_max_positions` counts only filled positions; two strategies can both enter before either fills (cap 1 → 2 positions). | `main.py:849-863` |
 | ~~L5~~ FIXED (F10) | Crash (reporting) | EOD summary crashes (`float * None`) after a same-day round trip when the submit response had no fill price; the SIGTERM summary too. | `main.py:97,105-116`, `order_manager.py:455` |
-| L6 | Minor | **FIXED 24 Dec 2026** (`8b414ba`). Telegram `/status` and `/close_all` show `int(qty)`, so fractional small-account positions read "0 shares". | `telegram_commands.py:302,518` |
+| ~~L6~~ FIXED | Minor | (24 Dec: `8b414ba`.) Telegram `/status` and `/close_all` show `int(qty)`, so fractional small-account positions read "0 shares". | `telegram_commands.py:302,518` |
 
 ### AlphaLive scripts / configs / deploy, wave 2 (repros: `scratchpad/wave2_live_ops/`)
 
@@ -258,9 +258,9 @@ Both audit waves are complete (first wave: one agent per repo; second wave: cros
 | ~~L10~~ FIXED (F21) | Medium | `verify_deployment.py` says "Safe to deploy" for a config folder the bot would refuse (never calls `validate_all`, ignores `STRATEGY_CONFIG_DIR`). | `scripts/verify_deployment.py` |
 | ~~L11~~ FIXED (F20) | Medium | No check that position sizes fit the account: the four production `ma_crossover` configs (30% each) size $120k of BUYs on $100k — silent margin use. | sizing / validation |
 | ~~L12~~ FIXED (F13) | Medium | No `.dockerignore`: a local `docker build` copies `.env` (and `.claude/settings.local.json`) into the image, and `run.py` loads it (`ALPACA_PAPER=false` from a stray `.env` turns live trading on). Railway's git build is unaffected. | repo root, `Dockerfile` |
-| L13 | Med-Low | **FIXED** in AlphaLive #13 (checked 24 Dec 2026). Dashboard realized P&L uses today's average buy cost instead of FIFO (buy 10@100, sell@110, buy 10@120, sell@125 → shows 150, truth 50); partly-filled-then-cancelled BUYs ignored. | `dashboard/index.html:683-698` |
-| L14 | Low | **FIXED 24 Dec 2026** (`fe3e3d9`). `live_signal_monitor.py` uses 1-minute bars for 15Min strategies and daily bars for 1Week. | `scripts/live_signal_monitor.py:107-112` |
-| L15 | Low | **FIXED 24 Dec 2026** (`7c756a5`, `7c8240d`); the Procfile and the replay config were already right. Broken paths/data: `analyze_logs.py` matches a log line the bot never writes (always 0 trades, HOLD counted twice); `test_replay_mode.sh` and `Procfile` point at configs that don't exist; `configs/research/vwap_reversion_AAPL_2020-2024.json` contains an error message, not a strategy. | various |
+| ~~L13~~ FIXED | Med-Low | (24 Dec: in AlphaLive #13.) Dashboard realized P&L uses today's average buy cost instead of FIFO (buy 10@100, sell@110, buy 10@120, sell@125 → shows 150, truth 50); partly-filled-then-cancelled BUYs ignored. | `dashboard/index.html:683-698` |
+| ~~L14~~ FIXED | Low | (24 Dec: `fe3e3d9`.) `live_signal_monitor.py` uses 1-minute bars for 15Min strategies and daily bars for 1Week. | `scripts/live_signal_monitor.py:107-112` |
+| ~~L15~~ FIXED | Low | (24 Dec: `7c756a5`, `7c8240d`; the Procfile and the replay config were already right.) Broken paths/data: `analyze_logs.py` matches a log line the bot never writes (always 0 trades, HOLD counted twice); `test_replay_mode.sh` and `Procfile` point at configs that don't exist; `configs/research/vwap_reversion_AAPL_2020-2024.json` contains an error message, not a strategy. | various |
 
 Also known, not code bugs: `.env` `ALPACA_BASE_URL` ends in `/v2` (doubles the path → 404); daily 1Day check only runs 09:35–09:59 ET; `security_audit.sh` "CRITICAL" is a false positive (regex matches the variable name, no real keys in history).
 
@@ -288,7 +288,7 @@ Also known, not code bugs: `.env` `ALPACA_BASE_URL` ends in `/v2` (doubles the p
 | ~~B13~~ FIXED (F17) | High (wrong numbers) | Monthly heatmap measures each month first→last point, losing the gap from the previous month-end (2021 shows +1.06% vs actual −7.53%); local-time date getters shift months in US timezones. | `MonthlyReturnsHeatmap.tsx:10-19` |
 | ~~B14~~ FIXED | Med-High | (Rechecked 24 Dec: rerun: the second request succeeds.) One transient yfinance error marks a ticker invalid until the server restarts. | `fetcher.py:193-196` |
 | ~~B15~~ FIXED | Medium | (Rechecked 24 Dec: AlphaLab #9; missing prices now lower the score, `0b2e2a3`.) Cache hits always report quality 1.0, so Data-page Refresh is a no-op showing 100%; scores keyed by ticker only. | `fetcher.py:78-82,346`, `DataManager.tsx:219` |
-| B16 | Medium | **FIXED 24 Dec 2026** (AlphaLab `9b480b3`): saved runs can be deleted. Saving to full or unavailable browser storage now reports the failure and preserves results and existing history (AlphaLab #35). The application still lacks history deletion controls. | `backtestStore.ts`, Overview |
+| ~~B16~~ FIXED | Medium | (24 Dec: AlphaLab `9b480b3`, saved runs can be deleted.) Saving to full or unavailable browser storage now reports the failure and preserves results and existing history (AlphaLab #35). The application still lacks history deletion controls. | `backtestStore.ts`, Overview |
 | ~~B17~~ FIXED | Medium | (Rechecked 24 Dec: AlphaLab #9.) Batch export labels results with whatever strategy is selected now, not the one that ran. | `BatchBacktest.tsx:72-76` |
 | ~~B18~~ FIXED | Medium | (Rechecked 24 Dec: AlphaLab #8.) The Interval select never reaches the backtest request; the quality check ignores interval. | `Backtest.tsx:102-114,132` |
 | ~~B19~~ FIXED | Medium | (Rechecked 24 Dec: optimizer equals the single run for all 9 strategies.) Optimizer ignores risk settings and the drawdown halt and counts orders as trades (+6.99%/134 vs single run +1.15%/63). | `parameter_optimizer.py:93-119` |
@@ -298,7 +298,7 @@ Also known, not code bugs: `.env` `ALPACA_BASE_URL` ends in `/v2` (doubles the p
 | ~~B23~~ FIXED | Low | (Rechecked 24 Dec: `0ebd67a`.) Data fetch rejects tickers like BRK-B (`isalpha()`), failing the whole batch. | `validators.py:25` |
 | ~~B24~~ FIXED (F26) | Low | Catch-all handler turns 400/405 (bad JSON, invalid dates) into 500 "Internal server error". | `routes.py:59` |
 | ~~B25~~ FIXED | Low | (Rechecked 24 Dec: rerun: real dates reported.) Data page "Coverage" column shows the requested range, not the dates the data actually covers. | Data page |
-| B26 | Low | **FIXED 24 Dec 2026** (AlphaLab `cd642a6`). Strategy parameter summary line omits the re-entry setting. | strategy params summary |
+| ~~B26~~ FIXED | Low | (24 Dec: AlphaLab `cd642a6`.) Strategy parameter summary line omits the re-entry setting. | strategy params summary |
 
 ## OPEN — AlphaLab ↔ AlphaLive boundary (repros: `scratchpad/wave2_crossrepo/`)
 
@@ -322,11 +322,11 @@ S9d (Medium, same run): a news item about Hyperliquid was attributed to JPM (sco
 |---|---|---|---|
 | ~~S1~~ FIXED (F5) | High | A wrong/missing API key or unknown ticker makes `/sentiment` 401/404, which AlphaLive treats as an outage → gate silently off (BUY allowed on a −0.9 score). | AlphaLive `alphasignal_client.py:242,436-444`; AlphaSignal `api/dependencies.py:173` |
 | ~~S2~~ FIXED (F18) | Med-High | `/health` is unauthenticated and does blocking SQLite work inside `async def`; 40 concurrent calls push `/sentiment` to 7 s → past AlphaLive's 6 s timeout. | `api/routes/health.py:52-93` |
-| S3 | Medium | **FIXED** (confirmed 24 Dec 2026 on the real app with a stubbed model). Sentiment prompt and cache key ignore the ticker: "Microsoft surges… Apple slumps" scores +0.8 for both. | `generation/sentiment.py:84-93,139` |
-| S4 | Medium | **FIXED** (confirmed 24 Dec 2026, same run). "Verbatim evidence" check passes with no evidence (`all([])` is True; a string splits into characters). | `sentiment.py:203-206` |
-| S5 | Med-Low | **FIXED** (confirmed 24 Dec 2026; two more malformed answers fixed in AlphaSignal `36bea22`). Valid non-object JSON from the model (`0.7`, `[…]`, `null`) crashes `/sentiment` with 500; out-of-range scores clamped and kept as reliable. | `sentiment.py:186-190` |
-| S6 | Low-Med | **FIXED** (confirmed 24 Dec 2026, same run). A zero-confidence document decides the score when alone (plain-mean fallback). | `sentiment.py:324-327` |
-| S7 | Low | **FIXED** in AlphaSignal #10 (checked 24 Dec 2026). Hybrid retrieval: all-zero BM25 scores normalise to 1.0 and crowd out relevant hits (`/query` only); `ticker_filter` not uppercased. | `retriever.py:482-533` |
+| ~~S3~~ FIXED | Medium | (24 Dec: confirmed on the real app with a stubbed model.) Sentiment prompt and cache key ignore the ticker: "Microsoft surges… Apple slumps" scores +0.8 for both. | `generation/sentiment.py:84-93,139` |
+| ~~S4~~ FIXED | Medium | (24 Dec: confirmed, same run.) "Verbatim evidence" check passes with no evidence (`all([])` is True; a string splits into characters). | `sentiment.py:203-206` |
+| ~~S5~~ FIXED | Med-Low | (24 Dec: confirmed; two more malformed answers fixed in AlphaSignal `36bea22`.) Valid non-object JSON from the model (`0.7`, `[…]`, `null`) crashes `/sentiment` with 500; out-of-range scores clamped and kept as reliable. | `sentiment.py:186-190` |
+| ~~S6~~ FIXED | Low-Med | (24 Dec: confirmed, same run.) A zero-confidence document decides the score when alone (plain-mean fallback). | `sentiment.py:324-327` |
+| ~~S7~~ FIXED | Low | (24 Dec: in AlphaSignal #10.) Hybrid retrieval: all-zero BM25 scores normalise to 1.0 and crowd out relevant hits (`/query` only); `ticker_filter` not uppercased. | `retriever.py:482-533` |
 
 Ops notes: the corpus ends 2026-08-07, so every `/sentiment` call today is `stale` and the gate never evaluates; 60 tests fail only because `tiktoken` can't download `cl100k_base` offline.
 
@@ -337,10 +337,10 @@ Ops notes: the corpus ends 2026-08-07, so every `/sentiment` call today is `stal
 | ID | Severity | Bug | Where |
 |---|---|---|---|
 | ~~S8~~ FIXED (F29) | High | `extract_sections` drops all text before the first matched section header: JPM 10-Qs keep only 0.6–3% of their text (MD&A lost); JPM 10-K MD&A stored as `item_8`. JPM has 103 10-Q chunks vs GS 6,377, so JPM sentiment is scored on boilerplate. | `ingestion/edgar.py:374-403` |
-| S9 | Medium | **FIXED 24 Dec 2026** (AlphaSignal `8cc9d57`). Ingestion failures are silent: Reuters feed host doesn't resolve and `feedparser` returns 0 entries with no warning (all news ever stored is Yahoo); an SEC 403/rate-limit returns `[]` and `/ingest` reports "completed". | `edgar.py:188`, `news.py:86-126` |
-| S10 | Medium | **FIXED** in AlphaSignal #9 (24 Dec 2026: four processes, 21 kills, no loss). Two processes ingesting at once (API + `build_corpus.py`) can roll back the vector-store manifest and delete the other's vectors, leaving SQLite chunks with no vectors. | `vector_store.py:181,323,373` |
+| ~~S9~~ FIXED | Medium | (24 Dec: AlphaSignal `8cc9d57`.) Ingestion failures are silent: Reuters feed host doesn't resolve and `feedparser` returns 0 entries with no warning (all news ever stored is Yahoo); an SEC 403/rate-limit returns `[]` and `/ingest` reports "completed". | `edgar.py:188`, `news.py:86-126` |
+| ~~S10~~ FIXED | Medium | (24 Dec: in AlphaSignal #9 (24 Dec 2026: four processes, 21 kills, no loss).) Two processes ingesting at once (API + `build_corpus.py`) can roll back the vector-store manifest and delete the other's vectors, leaving SQLite chunks with no vectors. | `vector_store.py:181,323,373` |
 | S11 | Low-Med | Cached EDGAR filing-date filtering fixed in AlphaSignal #20. Repeated backfills still parse and chunk eligible cached filings. The tested retry reused embeddings without advancing the FAISS generation. | `edgar.py`, `pipeline.py` |
-| S12 | Low | **FIXED 24 Dec 2026** (AlphaSignal `9321502`). `compute_ndcg` sizes the ideal score by results returned, not k, rewarding fewer results (latent: golden set unannotated). | `evaluator.py` |
+| ~~S12~~ FIXED | Low | (24 Dec: AlphaSignal `9321502`.) `compute_ndcg` sizes the ideal score by results returned, not k, rewarding fewer results (latent: golden set unannotated). | `evaluator.py` |
 | S13 | Low | Still open: a new evaluation needs paid API calls. Sentiment eval fixture's 15 events all fall in the 2020–2023 corpus gap (0% coverage by construction); committed `eval_results_2026-08-07.json` predates the `date_to` fix. | `run_eval` fixture |
 
 ---
