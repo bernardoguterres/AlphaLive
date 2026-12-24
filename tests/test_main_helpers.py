@@ -3286,3 +3286,18 @@ def test_run_startup_warmup_daily_stale_while_closed_still_exits(
         main_module._run_startup_warmup(
             [cfg], market_data, {cfg.ticker: Mock()}, Mock(), market_open=False
         )
+
+
+def test_startup_reports_positions_and_orders_without_a_strategy(real_bot_state):
+    """A strategy taken out of the configuration left its position behind. The
+    bot adopted it, but nothing watched its stop-loss and nobody was told."""
+    notifier = Mock()
+    real_bot_state.record_position_open("AAPL", 5, 100.0)
+    main_module._warn_about_unmanaged({"AAPL": Mock()}, real_bot_state, notifier)
+    notifier.send_error_alert.assert_not_called()
+
+    real_bot_state.record_position_open("MSFT", 5, 100.0)
+    real_bot_state.create_submission_intent("KO", "BUY", 5, "market", "s")
+    main_module._warn_about_unmanaged({"AAPL": Mock()}, real_bot_state, notifier)
+    (alert,) = [c.args[0] for c in notifier.send_error_alert.call_args_list]
+    assert "KO, MSFT" in alert and "AAPL" not in alert and "stop-loss" in alert

@@ -1858,6 +1858,22 @@ def _sync_position_ledger(broker, bot_state, notifier) -> None:
             )
 
 
+def _warn_about_unmanaged(order_manager_map: dict, bot_state, notifier) -> None:
+    """Report positions and open orders whose ticker has no strategy (any more).
+    Exits are checked per strategy, so nothing protects them."""
+    ledger = bot_state.get_open_positions()
+    tickers = {intent["ticker"] for intent in bot_state.list_open_intents()}
+    tickers = sorted((tickers | set(ledger)) - set(order_manager_map))
+    if tickers:
+        logger.error(f"No strategy is configured for {', '.join(tickers)}")
+        notifier.send_error_alert(
+            f"⛔ {', '.join(tickers)}: there is an open position or order, but no "
+            f"strategy is configured for it. The bot does not check its stop-loss "
+            f"or take-profit. Sell it at Alpaca or with /close_all, or put the "
+            f"strategy back."
+        )
+
+
 def _reconcile_open_submission_intents(
     order_manager_map: dict, bot_state, notifier
 ) -> None:
@@ -2280,6 +2296,7 @@ def main(
     # left for fill reconciliation; other discrepancies are adopted or
     # removed with an alert. Only mid-session drift auto-halts.
     _sync_position_ledger(broker, bot_state, notifier)
+    _warn_about_unmanaged(order_manager_map, bot_state, notifier)
 
     # Restore stateful signal-engine state (in_position/entry/peak) from the
     # state file, reconciled against the just-synced position ledger.
