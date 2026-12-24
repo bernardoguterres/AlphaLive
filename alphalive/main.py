@@ -1239,6 +1239,101 @@ def _check_signal_for_strategy(
     last_signal_check_map.pop(("retry", strat_cfg.ticker), None)
 
 
+def _check_position_exits(
+    pos,
+    current_prices: dict,
+    order_manager_map: dict,
+    bot_state,
+    app_config,
+    notifier,
+    signal_engine_map: dict,
+) -> None:
+    """Check one position's stop loss, take profit and trailing stop, and
+    close it when one is hit."""
+    ticker = pos.symbol
+
+    if ticker not in order_manager_map:
+        logger.warning(
+            f"No order manager for {ticker}, skipping exit check"
+        )
+        return
+
+    if current_prices.get(ticker) is None:
+        msg = f"No price for {ticker}: its stop-loss and take-profit were not checked"
+        logger.error(msg)
+        notifier.send_error_alert(f"⚠️ {msg}")
+        return
+
+    if pos.current_price is not None:
+        bot_state.set_position_high(ticker, pos.current_price)
+    known_high = bot_state.get_position_high(ticker) or pos.avg_entry_price
+
+    pos_dict = [
+        {
+            "ticker": ticker,
+            "avg_entry": pos.avg_entry_price,
+            "side": pos.side,
+            "qty": pos.qty,
+            "highest_since_entry": known_high,
+        }
+    ]
+
+    exits = order_manager_map[ticker].check_exits(pos_dict, current_prices)
+
+    for exit_signal in exits:
+        logger.info(
+            f"EXIT: {exit_signal['ticker']} - {exit_signal['reason']}"
+        )
+
+        if app_config.dry_run:
+            logger.info(f"[DRY RUN] Would SELL {exit_signal['ticker']}")
+            continue
+
+        result = order_manager_map[ticker].close_position(
+            ticker=exit_signal["ticker"],
+            reason=exit_signal["reason"],
+        )
+
+        if result["status"] == "success":
+            # Confirmed flat at the broker. The fill itself (P&L,
+            # ledger, risk counters) was booked from the broker's
+            # order report by OrderManager._apply_order_progress -
+            # booking it again here would double count.
+            bot_state.clear_position_high(ticker)
+            bot_state.clear_entry_timestamp(ticker)
+
+            # SL/TP closed the position outside the signal engine.
+            # Stateful strategies keep their own position state
+            # until their own exit (as in the AlphaLab backtest);
+            # the others are reset to flat. Also opens the opt-in
+            # ma_crossover re-entry window.
+            if signal_engine_map and ticker in signal_engine_map:
+                signal_engine_map[ticker].on_protective_exit(
+                    datetime.now(ET), confirmed_flat=True
+                )
+                bot_state.save_engine_state(
+                    ticker, signal_engine_map[ticker].get_state()
+                )
+            notifier.send_alert(
+                f"Position closed by risk exit: {ticker} - "
+                f"{exit_signal['reason']}"
+            )
+        elif result["status"] in ("pending", "partial"):
+            # A market close is normally acknowledged as accepted/
+            # new and fills moments later, so the exit was decided
+            # now even though the fill isn't confirmed yet. Open
+            # the opt-in ma_crossover re-entry window here too: if
+            # the close never completes, the ledger keeps the
+            # position and sync_position(True) clears the window.
+            if signal_engine_map and ticker in signal_engine_map:
+                signal_engine_map[ticker].on_protective_exit(
+                    datetime.now(ET), confirmed_flat=False
+                )
+                bot_state.save_engine_state(
+                    ticker, signal_engine_map[ticker].get_state()
+                )
+
+
 def _run_exit_checks(
     broker,
     market_data,
@@ -1275,81 +1370,24 @@ def _run_exit_checks(
                     current_prices[pos.symbol] = pos.current_price
 
             for pos in positions:
-                ticker = pos.symbol
-
-                if ticker not in order_manager_map:
-                    logger.warning(
-                        f"No order manager for {ticker}, skipping exit check"
+                # One position's problem must not leave the others unprotected.
+                try:
+                    _check_position_exits(
+                        pos,
+                        current_prices,
+                        order_manager_map,
+                        bot_state,
+                        app_config,
+                        notifier,
+                        signal_engine_map,
                     )
-                    continue
-
-                bot_state.set_position_high(ticker, pos.current_price)
-                known_high = bot_state.get_position_high(ticker) or pos.avg_entry_price
-
-                pos_dict = [
-                    {
-                        "ticker": ticker,
-                        "avg_entry": pos.avg_entry_price,
-                        "side": pos.side,
-                        "qty": pos.qty,
-                        "highest_since_entry": known_high,
-                    }
-                ]
-
-                exits = order_manager_map[ticker].check_exits(pos_dict, current_prices)
-
-                for exit_signal in exits:
-                    logger.info(
-                        f"EXIT: {exit_signal['ticker']} - {exit_signal['reason']}"
+                except Exception as e:
+                    logger.error(
+                        f"Exit check error for {pos.symbol}: {e}", exc_info=True
                     )
-
-                    if app_config.dry_run:
-                        logger.info(f"[DRY RUN] Would SELL {exit_signal['ticker']}")
-                        continue
-
-                    result = order_manager_map[ticker].close_position(
-                        ticker=exit_signal["ticker"],
-                        reason=exit_signal["reason"],
+                    notifier.send_error_alert(
+                        f"Exit check failed for {pos.symbol}: {e}"
                     )
-
-                    if result["status"] == "success":
-                        # Confirmed flat at the broker. The fill itself (P&L,
-                        # ledger, risk counters) was booked from the broker's
-                        # order report by OrderManager._apply_order_progress -
-                        # booking it again here would double count.
-                        bot_state.clear_position_high(ticker)
-                        bot_state.clear_entry_timestamp(ticker)
-
-                        # SL/TP closed the position outside the signal engine.
-                        # Stateful strategies keep their own position state
-                        # until their own exit (as in the AlphaLab backtest);
-                        # the others are reset to flat. Also opens the opt-in
-                        # ma_crossover re-entry window.
-                        if signal_engine_map and ticker in signal_engine_map:
-                            signal_engine_map[ticker].on_protective_exit(
-                                datetime.now(ET), confirmed_flat=True
-                            )
-                            bot_state.save_engine_state(
-                                ticker, signal_engine_map[ticker].get_state()
-                            )
-                        notifier.send_alert(
-                            f"Position closed by risk exit: {ticker} - "
-                            f"{exit_signal['reason']}"
-                        )
-                    elif result["status"] in ("pending", "partial"):
-                        # A market close is normally acknowledged as accepted/
-                        # new and fills moments later, so the exit was decided
-                        # now even though the fill isn't confirmed yet. Open
-                        # the opt-in ma_crossover re-entry window here too: if
-                        # the close never completes, the ledger keeps the
-                        # position and sync_position(True) clears the window.
-                        if signal_engine_map and ticker in signal_engine_map:
-                            signal_engine_map[ticker].on_protective_exit(
-                                datetime.now(ET), confirmed_flat=False
-                            )
-                            bot_state.save_engine_state(
-                                ticker, signal_engine_map[ticker].get_state()
-                            )
 
     except Exception as e:
         logger.error(f"Exit check error: {e}", exc_info=True)

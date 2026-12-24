@@ -23,6 +23,7 @@ Signal-data policy (2026-10 repair):
 """
 
 import logging
+import math
 import os
 from datetime import datetime, time as _time, timedelta
 from math import ceil
@@ -242,6 +243,9 @@ class MarketDataFetcher:
                 lambda: self.client.get_stock_latest_trade(request)
             )
             price = latest_trade[ticker].price
+            if not (math.isfinite(price) and price > 0):
+                # 0 would trigger a stop-loss, NaN would disable it.
+                raise ValueError(f"latest trade has an unusable price: {price}")
             logger.debug(f"Current price for {ticker}: ${price:.2f}")
             return price
 

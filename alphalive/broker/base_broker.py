@@ -20,10 +20,11 @@ class Position:
     qty: float
     side: str  # "long" or "short"
     avg_entry_price: float
-    current_price: float
-    unrealized_pl: float
-    unrealized_plpc: float  # Percent
-    market_value: float
+    # None when the broker has no price for the holding (halted, delisted)
+    current_price: Optional[float]
+    unrealized_pl: Optional[float]
+    unrealized_plpc: Optional[float]  # Percent
+    market_value: Optional[float]
 
 
 @dataclass

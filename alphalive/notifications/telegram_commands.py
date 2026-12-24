@@ -302,6 +302,11 @@ class TelegramCommandListener:
             if positions:
                 pos_lines = []
                 for pos in positions:
+                    if pos.unrealized_pl is None or pos.unrealized_plpc is None:
+                        pos_lines.append(
+                            f"  • {pos.symbol}: {int(pos.qty)} shares, no price"
+                        )
+                        continue
                     pnl_sign = "+" if pos.unrealized_pl >= 0 else ""
                     pos_lines.append(
                         f"  • {pos.symbol}: {int(pos.qty)} shares, "

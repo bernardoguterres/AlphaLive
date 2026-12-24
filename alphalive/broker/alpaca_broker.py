@@ -818,17 +818,24 @@ class AlpacaBroker(BaseBroker):
             raise BrokerError(f"Unexpected error: {e}")
 
     def _convert_position(self, alpaca_position) -> Position:
-        """Convert Alpaca position to our Position dataclass."""
+        """Convert Alpaca position to our Position dataclass.
+
+        Alpaca sends null price fields for a holding it cannot price. That
+        must not make the other positions unreadable."""
+
+        def number(value):
+            return None if value is None else float(value)
+
+        plpc = number(alpaca_position.unrealized_plpc)
         return Position(
             symbol=alpaca_position.symbol,
             qty=float(alpaca_position.qty),
             side="long" if float(alpaca_position.qty) > 0 else "short",
             avg_entry_price=float(alpaca_position.avg_entry_price),
-            current_price=float(alpaca_position.current_price),
-            unrealized_pl=float(alpaca_position.unrealized_pl),
-            unrealized_plpc=float(alpaca_position.unrealized_plpc)
-            * 100,  # Convert to percentage
-            market_value=float(alpaca_position.market_value),
+            current_price=number(alpaca_position.current_price),
+            unrealized_pl=number(alpaca_position.unrealized_pl),
+            unrealized_plpc=None if plpc is None else plpc * 100,  # percentage
+            market_value=number(alpaca_position.market_value),
         )
 
     def _convert_order(self, alpaca_order) -> Order:

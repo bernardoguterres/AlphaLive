@@ -199,9 +199,11 @@ class SimState:
     def position_json(self, sym):
         p = self.positions[sym]
         px = self.prices.get(sym, p["avg"])
+        priced = px is not None  # a None price is reported as null, as Alpaca does
+        px = px or 0.0
         mv = p["qty"] * px
         cost = p["qty"] * p["avg"]
-        return {
+        data = {
             "asset_id": _ASSET_ID,
             "symbol": sym,
             "exchange": "NASDAQ",
@@ -220,10 +222,23 @@ class SimState:
             "lastday_price": f"{px:.4f}",
             "change_today": "0",
         }
+        if not priced:
+            for key in (
+                "market_value",
+                "unrealized_pl",
+                "unrealized_plpc",
+                "unrealized_intraday_pl",
+                "unrealized_intraday_plpc",
+                "current_price",
+                "change_today",
+            ):
+                data[key] = None
+        return data
 
     def account_json(self):
         lmv = sum(
-            p["qty"] * self.prices.get(s, p["avg"]) for s, p in self.positions.items()
+            p["qty"] * (self.prices.get(s, p["avg"]) or 0.0)
+            for s, p in self.positions.items()
         )
         eq = self.cash + lmv
         return {

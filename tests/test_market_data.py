@@ -338,6 +338,17 @@ def test_get_current_price_never_falls_back_to_adjusted_cached_close(
         market_data_fetcher.get_current_price("AAPL")
 
 
+@pytest.mark.parametrize("price", [0.0, -1.0, float("nan"), float("inf")])
+def test_get_current_price_rejects_unusable_price(
+    market_data_fetcher, mock_alpaca_client, price
+):
+    """0 would trigger a stop-loss on a healthy position and NaN would disable
+    it. Raising makes the exit check use the broker's own price instead."""
+    mock_alpaca_client.get_stock_latest_trade.return_value = {"AAPL": Mock(price=price)}
+    with pytest.raises(Exception, match="Unable to get current price"):
+        market_data_fetcher.get_current_price("AAPL")
+
+
 def test_get_current_price_no_fallback(market_data_fetcher, mock_alpaca_client):
     """Test exception when API fails and no cache."""
     mock_alpaca_client.get_stock_latest_trade.side_effect = Exception("API timeout")
