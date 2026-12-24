@@ -66,6 +66,7 @@ def parse_log_file(log_path: Path) -> Dict[str, List[Dict]]:
                 )
                 if decision_match:
                     signal, action, reason = decision_match.groups()
+                    # The signal itself was counted from its "Signal:" line.
                     if action == "BLOCKED":
                         results["blocks"].append(
                             {
@@ -75,20 +76,12 @@ def parse_log_file(log_path: Path) -> Dict[str, List[Dict]]:
                                 "line": line.strip(),
                             }
                         )
-                    else:
-                        results["signals"].append(
-                            {
-                                "timestamp": timestamp,
-                                "signal": signal,
-                                "action": action,
-                                "reason": reason,
-                                "line": line.strip(),
-                            }
-                        )
 
-            # Trade executions
-            elif "Trade executed |" in line:
-                trade_match = re.search(r"(BUY|SELL) ([\d.]+) (\w+) @ \$([\d.]+)", line)
+            # Trade executions, one line per (partial) fill
+            elif "Fill applied (" in line:
+                trade_match = re.search(
+                    r": (BUY|SELL|CLOSE) ([\d.]+) (\S+) @ \$([\d.]+)", line
+                )
                 if trade_match:
                     side, qty, ticker, price = trade_match.groups()
                     results["trades"].append(
@@ -103,7 +96,7 @@ def parse_log_file(log_path: Path) -> Dict[str, List[Dict]]:
                     )
 
             # Errors
-            elif "[ERROR]" in line or "Trade blocked:" in line:
+            elif "[ERROR]" in line or "[CRITICAL]" in line:
                 results["errors"].append({"timestamp": timestamp, "line": line.strip()})
 
     return results
@@ -126,7 +119,7 @@ def print_summary(results: Dict[str, List[Dict]]):
         print(f"  {signal}: {count}")
 
     # Trade summary
-    print(f"\n TRADE EXECUTIONS: {len(results['trades'])}")
+    print(f"\n FILLS: {len(results['trades'])}")
     print(f"{'─' * 80}")
     if results["trades"]:
         for trade in results["trades"]:
@@ -136,7 +129,7 @@ def print_summary(results: Dict[str, List[Dict]]):
                 f"@ ${trade['price']:.2f} (Total: ${total:.2f})"
             )
     else:
-        print("  No trades executed")
+        print("  No fills")
 
     # Blocked trades
     print(f"\n BLOCKED TRADES: {len(results['blocks'])}")
