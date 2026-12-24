@@ -138,6 +138,34 @@ def test_command_addressed_to_the_bot_in_a_group(bot):
     assert b.rm.global_risk.is_manual_paused()
 
 
+@pytest.mark.parametrize("filled", [0, 40])
+def test_close_all_cancels_a_buy_that_is_still_open(bot, filled):
+    """Otherwise the bot reports it is flat and buys afterwards."""
+    b = bot({"execution": {"order_type": "limit"}})
+    submit(b.om, BUY)
+    buy = last_coid(b.sim)
+    if filled:
+        ctl(b.sim, "fill", client_order_id=buy, qty=filled, price=100)
+    b.listener._handle_command("/close_all")
+    assert "AAPL" in said(b)[-1] and "/confirm_close" in said(b)[-1]
+    assert b.sim.order(buy)["status"] != "canceled"  # only asked so far
+
+    b.listener._handle_command("/confirm_close")
+    assert b.sim.order(buy)["status"] == "canceled"
+    assert [float(o["qty"]) for o in _sells(b.sim)] == ([filled] if filled else [])
+    assert "buy order cancelled" in said(b)[-1].lower()
+
+
+def test_close_all_says_when_a_buy_could_not_be_cancelled(bot, monkeypatch):
+    b = bot({"execution": {"order_type": "limit"}})
+    submit(b.om, BUY)
+    monkeypatch.setattr(b.om.broker, "cancel_order", lambda _id: False)
+    b.listener._handle_command("/close_all")
+    b.listener._handle_command("/confirm_close")
+    assert "Incomplete" in said(b)[-1]
+    assert "buy order may still be open" in said(b)[-1].lower()
+
+
 def _pause_line(text):
     return next(line for line in text.splitlines() if "Trading Paused" in line)
 

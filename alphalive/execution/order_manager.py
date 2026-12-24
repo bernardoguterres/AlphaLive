@@ -942,6 +942,15 @@ class OrderManager:
                 }
         return None
 
+    def has_open_entry_order(self) -> bool:
+        """True while a BUY of this strategy may still fill."""
+        if self.state is None or self.dry_run:
+            return False
+        return any(
+            i["ticker"] == self.config.ticker and i["side"] == "BUY"
+            for i in self.state.list_open_intents()
+        )
+
     def cancel_open_entry_orders(self, reason: str) -> int:
         """Cancel BUY orders still working at the broker (pause policy: a
         paused bot takes on no new exposure). Exit/close orders are never

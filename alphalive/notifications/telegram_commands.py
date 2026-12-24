@@ -568,6 +568,34 @@ class TelegramCommandListener:
             )
         return out
 
+    def _open_entries(self) -> list:
+        """Tickers with a BUY order that may still fill."""
+        return [
+            ticker
+            for ticker, om in self.order_manager_map.items()
+            if om.has_open_entry_order()
+        ]
+
+    def _cancel_open_entries(self, results: list) -> bool:
+        """Cancel BUY orders still open; False if one may still be working."""
+        all_done = True
+        for ticker in self._open_entries():
+            om = self.order_manager_map[ticker]
+            try:
+                cancelled = om.cancel_open_entry_orders("Telegram /close_all")
+                still_open = om.has_open_entry_order()
+            except Exception as e:
+                logger.error(f"Cancelling {ticker} entry failed: {e}", exc_info=True)
+                still_open = True
+            if still_open:
+                all_done = False
+                results.append(f"❓ {ticker}: Buy order may still be open")
+            elif cancelled:
+                results.append(f"✅ {ticker}: Buy order cancelled")
+            else:
+                results.append(f"✅ {ticker}: Buy order was already finished")
+        return all_done
+
     def _cmd_close_all(self, sent_at: float):
         """Handle /close_all command (ask for confirmation first).
 
@@ -576,8 +604,9 @@ class TelegramCommandListener:
         account regardless of how many strategies are configured.
         """
         positions = self.broker.get_all_positions()
+        entries = self._open_entries()
 
-        if not positions:
+        if not positions and not entries:
             self.notifier.send_message("No open positions to close.")
             return
 
@@ -587,6 +616,7 @@ class TelegramCommandListener:
 
         pos_list = "\n".join(
             [f"  • {pos.symbol}: {_shares(pos.qty)} shares" for pos in positions]
+            + [f"  • {ticker}: buy order still open" for ticker in entries]
         )
         scope_note = (
             f" across {len(self.strategy_configs)} strategies"
@@ -636,10 +666,14 @@ class TelegramCommandListener:
         # Clear pending flag
         self._pending_close_all = False
 
+        # Buy orders first: one that fills after the sale would leave a position
+        results = []
+        any_incomplete = not self._cancel_open_entries(results)
+
         # Close all positions
         positions = self.broker.get_all_positions()
 
-        if not positions:
+        if not positions and not results:
             self.notifier.send_message("No open positions to close.")
             return
 
@@ -647,8 +681,6 @@ class TelegramCommandListener:
             f"Closing ALL positions via Telegram command ({len(positions)} positions)"
         )
 
-        results = []
-        any_incomplete = False
         for pos in positions:
             om = self.order_manager_map.get(pos.symbol)
             if om is None:
