@@ -212,6 +212,16 @@ def test_main_dashboard_pause_blocks_entries_but_keeps_exits_running(main_mocks)
     assert main_mocks["broker"].get_all_positions.called  # exit checks ran
 
 
+@pytest.mark.parametrize("held", [{}, {"AAPL": {"qty": 5, "entry_price": 100.0}}])
+def test_main_tells_the_warmup_about_open_positions(main_mocks, held):
+    main_mocks["state"].get_open_positions.return_value = held
+    main_mocks["state"].get_position_high.return_value = 100.0
+    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
+    with patch("alphalive.main._run_startup_warmup") as warmup:
+        main_module.main(config_path="dummy.json")
+    assert warmup.call_args.kwargs["positions_open"] is bool(held)
+
+
 def test_main_loop_syncs_the_orders_on_every_pass(main_mocks):
     main_mocks["broker"].is_market_open.return_value = True
     main_mocks["sleep"].side_effect = _sleep_raises_after(3)

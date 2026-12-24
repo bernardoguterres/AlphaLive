@@ -1272,6 +1272,10 @@ def _check_signal_for_strategy(
                 morning_checks_done.add(strat_cfg.ticker)
                 return
     else:
+        if (now_et.hour, now_et.minute) < (9, 35):
+            # Until a stock has traded today, its last price is yesterday's, and
+            # an order would be sized on it. Daily checks wait as well.
+            return
         pass_key = ("pass", strat_cfg.ticker)
         previous_pass = last_signal_check_map.get(pass_key)
         if previous_pass is None:
@@ -1398,6 +1402,15 @@ def _check_signal_for_strategy(
                 _mark_periodic_check_done(
                     strat_cfg, now_et, morning_checks_done, bot_state, notifier
                 )
+                check_finished()
+                return
+        elif strat_cfg.timeframe in ("1Hour", "15Min"):
+            judged_until = _judged_until(strat_cfg, bot_state)
+            if judged_until is not None and (
+                df.index[-1] + BAR_LENGTH[strat_cfg.timeframe] <= judged_until
+            ):
+                # A restart between two bars. A second BUY on the same one could
+                # undo a stop-loss.
                 check_finished()
                 return
 

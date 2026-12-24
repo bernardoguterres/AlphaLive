@@ -851,7 +851,7 @@ def _run_sessions(rig, clock, days, seconds=30):
 def test_last_bar_of_the_day_is_decided_on_at_the_next_open(
     sample_strategy_dict, tmp_path, monkeypatch, timeframe, freq
 ):
-    """It was refused as old at 09:30, judged as a missed bar one bar later, and
+    """It was refused as old at the open, judged as a missed bar one bar later, and
     a BUY on it was lost."""
     rig = Rig(sample_strategy_dict, tmp_path, timeframe=timeframe)
     clock = Clock(monkeypatch, OPEN)
@@ -864,11 +864,51 @@ def test_last_bar_of_the_day_is_decided_on_at_the_next_open(
     second_day = [f"{t:%d %H:%M}" for t in provider.seen if t.day == 10]
     first = "09:00" if freq == "1h" else "09:30"
     last = "15:00" if freq == "1h" else "15:45"
-    assert asked[[a[:2] for a in asked].index("10")] == "10 09:30"
+    # Not before 09:35: until a stock trades, its price is yesterday's.
+    assert asked[[a[:2] for a in asked].index("10")] == "10 09:35"
     assert provider.seen.count(pd.Timestamp(f"2024-01-09 {last}", tz=ET)) == 1
     assert second_day[0] == f"10 {first}"
     assert len(provider.seen) == len(set(provider.seen))
     rig.notifier.send_error_alert.assert_not_called()
+
+
+@pytest.mark.parametrize("timeframe, freq", [("1Hour", "1h"), ("15Min", "15min")])
+def test_restart_after_the_open_does_not_judge_the_last_bar_again(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, freq
+):
+    """Bought at the open and stopped out, the stock was bought again after a
+    restart, on the same bar of the day before."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe=timeframe)
+    clock = Clock(monkeypatch, OPEN)
+    provider = _Provider(rig, monkeypatch, clock, freq, pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real().loc[
+        lambda df: _regular_hours(df.index, provider.step)
+    ]
+    before = pd.Timestamp("2024-01-08 16:00", tz=ET) - 2 * provider.step
+    key = main_module._strategy_key(rig.config)
+    rig.state.set_judged_bar(rig.ticker, key, str(before))
+    for start in (OPEN, OPEN.replace(minute=38)):
+        rig.last_checks, clock.now = {}, start  # a new process
+        while clock.now < start + timedelta(minutes=3):
+            rig.tick(clock.now)
+            clock.now += timedelta(seconds=30)
+    assert [f"{t:%d}" for t in provider.seen] == ["08"]
+
+
+@pytest.mark.parametrize("bar", ["garbage", "", "NaT", None, 5, "2024-01-09 11:00"])
+def test_damaged_time_of_the_last_bar_does_not_stop_the_checks(
+    sample_strategy_dict, tmp_path, monkeypatch, bar
+):
+    """It raised on every pass of the main loop, before the stops were checked."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="15Min")
+    clock = Clock(monkeypatch, OPEN)
+    provider = _Provider(rig, monkeypatch, clock, "15min", pd.Timedelta(0))
+    key = main_module._strategy_key(rig.config)
+    rig.state.state["judged_bars"] = {rig.ticker: {"strategy": key, "bar": bar}}
+    clock.now = OPEN.replace(hour=11, minute=0, second=3)
+    rig.tick(clock.now)
+    assert [f"{t:%H:%M}" for t in provider.seen] == ["10:45"]
 
 
 @pytest.mark.parametrize(
