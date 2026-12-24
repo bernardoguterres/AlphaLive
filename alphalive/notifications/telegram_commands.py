@@ -15,6 +15,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 
+from alphalive.state import INTENT_UNCERTAIN
 from alphalive.utils.env_bool import read_bool_env
 
 logger = logging.getLogger(__name__)
@@ -331,6 +332,8 @@ class TelegramCommandListener:
             # Get trading mode
             paper = self.broker.paper if hasattr(self.broker, "paper") else True
             mode = "Paper Trading" if paper else "LIVE TRADING"
+            if self.order_manager.dry_run is True:
+                mode = "DRY RUN (no orders are sent)"
 
             # Format positions
             if positions:
@@ -353,7 +356,10 @@ class TelegramCommandListener:
 
             # Every reason why no new position would be opened, not only the
             # /pause flag: "No" has to mean that the bot can buy.
-            paused = [*self._manual_pause(), *self._describe_other_active_halts()]
+            paused = [
+                *self._manual_pause(),
+                *self._describe_other_active_halts(account.equity),
+            ]
             paused_str = "Yes ⏸ - " + "; ".join(paused) if paused else "No ▶️"
 
             multi = len(self.strategy_configs) > 1
@@ -485,7 +491,12 @@ class TelegramCommandListener:
 
         logger.info("Trading resumed via Telegram /resume command")
 
-        remaining = self._describe_other_active_halts()
+        try:
+            equity = self.broker.get_account().equity
+        except Exception as e:
+            logger.warning(f"/resume could not read the account: {e}")
+            equity = None
+        remaining = self._describe_other_active_halts(equity)
         if remaining:
             message = (
                 "▶️ <b>Telegram Pause Cleared</b>\n\n"
@@ -514,11 +525,12 @@ class TelegramCommandListener:
             )
         return ["Telegram /pause"] if paused else []
 
-    def _describe_other_active_halts(self) -> list:
+    def _describe_other_active_halts(self, equity=None) -> list:
         """Return human-readable descriptions of any halt still active
         after clearing the Telegram manual pause, so /resume never claims
         trading resumed when the env var, a circuit breaker, or degraded
-        mode is still blocking it."""
+        mode is still blocking it. The daily loss is compared with `equity`:
+        its halt is otherwise only set when the next BUY is refused."""
         halts = []
         try:
             if read_bool_env("TRADING_PAUSED", default=False):
@@ -531,11 +543,21 @@ class TelegramCommandListener:
             if state is not None and state.check_dashboard_paused():
                 halts.append("dashboard kill switch")
             stats = self.global_risk.get_global_stats()
+            managers = self.global_risk.strategy_managers
             if stats.get("strategies_halted"):
                 halts.append(
                     f"Global daily loss limit: {stats.get('halt_reason', 'halted')}"
                 )
-            for ticker, rm in self.global_risk.strategy_managers.items():
+            elif equity:
+                base = stats.get("start_equity") or equity
+                loss_pct = -sum(rm.daily_pnl for rm in managers.values()) / base * 100
+                halts.extend(
+                    f"{ticker}: daily loss limit reached "
+                    f"({loss_pct:.2f}% of {rm.risk_config.max_daily_loss_pct}%)"
+                    for ticker, rm in managers.items()
+                    if loss_pct > 0 and loss_pct >= rm.risk_config.max_daily_loss_pct
+                )
+            for ticker, rm in managers.items():
                 if getattr(rm, "trading_paused_by_circuit_breaker", False):
                     halts.append(f"{ticker}: consecutive-loss circuit breaker")
                 if getattr(rm, "degraded_mode", False):
@@ -548,6 +570,13 @@ class TelegramCommandListener:
                 halts.append("Broker degraded mode")
             halts.extend(self._cost_limit_halts(self.risk_manager))
 
+        for ticker, om in self.order_manager_map.items():
+            if om.state is not None and any(
+                i["ticker"] == ticker and i["status"] == INTENT_UNCERTAIN
+                for i in om.state.list_open_intents()
+            ):
+                halts.append(f"{ticker}: locked until an unclear order is resolved")
+
         return halts
 
     @staticmethod
@@ -555,6 +584,7 @@ class TelegramCommandListener:
         """Cost-safety limits that block entries until their counter resets
         (they are not cleared by /resume)."""
         out = []
+        rm._maybe_reset_api_hour()
         trades = getattr(rm, "trades_today", 0)
         max_trades = getattr(rm, "max_trades_per_day", None)
         if isinstance(max_trades, int) and trades >= max_trades:

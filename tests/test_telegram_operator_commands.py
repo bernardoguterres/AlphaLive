@@ -1,6 +1,7 @@
 """Telegram commands against the real order manager and the broker simulator."""
 
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -217,3 +218,59 @@ def test_fractional_shares_are_shown(bot):
     b.listener._handle_command("/status")
     b.listener._handle_command("/close_all")
     assert all("0.4567 shares" in text for text in said(b))
+
+
+def _paused_line(b):
+    b.listener._handle_command("/status")
+    return _pause_line(said(b)[-1])
+
+
+def test_status_shows_the_daily_loss_limit_before_a_buy_runs_into_it(bot):
+    """It said "No" with a 4 % loss and a 3 % limit, until a BUY was refused."""
+    b = bot({"risk": {"max_daily_loss_pct": 3.0}})
+    b.rm.daily_pnl = -2900.0
+    assert "No" in _paused_line(b)
+    b.rm.daily_pnl = -4000.0
+    assert "daily loss limit" in _paused_line(b)
+    assert submit(b.om, BUY)["status"] == "blocked"
+    b.listener._handle_command("/resume")
+    assert "halted for other reasons" in said(b)[-1]
+
+
+def test_status_does_not_repeat_yesterdays_halt(bot, monkeypatch):
+    b = bot({"risk": {"max_daily_loss_pct": 3.0}})
+    b.rm.daily_pnl = -4000.0
+    submit(b.om, BUY)
+    assert "loss" in _paused_line(b)
+    b.rm.daily_pnl = 0.0  # as the daily reset does
+    b.rm.global_risk.global_daily_stats["date"] -= timedelta(days=1)
+    assert "No" in _paused_line(b)
+
+
+def test_status_does_not_repeat_last_hours_api_limit(bot):
+    b = bot()
+    b.rm.api_calls_this_hour = b.rm.max_api_calls_per_hour
+    assert "API call budget" in _paused_line(b)
+    b.rm.last_hour_reset -= timedelta(hours=1)
+    assert "No" in _paused_line(b)
+
+
+def test_status_and_resume_show_a_ticker_locked_by_an_unknown_order(bot):
+    b = bot()
+    hold(b)
+    intent = b.state.create_submission_intent(
+        ticker="AAPL", side="CLOSE", qty=5.0, order_type="market"
+    )
+    b.state.update_submission_intent(
+        intent["intent_id"], status="uncertain", is_quarantine=True
+    )
+    assert "AAPL" in _paused_line(b)
+    b.listener._handle_command("/resume")
+    assert "AAPL" in said(b)[-1] and "New signals will be" not in said(b)[-1]
+
+
+def test_status_names_a_dry_run(bot):
+    b = bot()
+    b.om.dry_run = True
+    b.listener._handle_command("/status")
+    assert "DRY RUN" in said(b)[-1]

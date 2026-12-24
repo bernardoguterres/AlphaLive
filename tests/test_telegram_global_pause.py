@@ -51,7 +51,7 @@ def _listener(order_manager, risk_manager, config, global_risk, notifier=None):
         chat_id="123456",
         order_manager=order_manager,
         risk_manager=risk_manager,
-        broker=Mock(),
+        broker=Mock(get_account=Mock(return_value=Mock(equity=100_000.0))),
         notifier=notifier or Mock(),
         config=config,
         global_risk=global_risk,
@@ -73,7 +73,7 @@ def test_single_strategy_global_pause_blocks_it(sample_config, bot_state):
     rm = _make_risk_manager("AAPL", global_risk=global_risk)
     global_risk.register_strategy("AAPL", rm)
 
-    listener = _listener(Mock(), rm, sample_config, global_risk)
+    listener = _listener(Mock(state=None), rm, sample_config, global_risk)
     listener._handle_command("/pause")
 
     can_trade, reason = rm.can_trade(
@@ -103,7 +103,7 @@ def test_multi_strategy_pause_blocks_every_strategy(sample_config, bot_state):
 
     # Listener was constructed with only AAPL's components (mirrors
     # main.py's "first_ticker" wiring) - the bug this test guards against.
-    listener = _listener(Mock(), rm_aapl, sample_config, global_risk)
+    listener = _listener(Mock(state=None), rm_aapl, sample_config, global_risk)
     listener._handle_command("/pause")
 
     for ticker, rm in (("AAPL", rm_aapl), ("MSFT", rm_msft), ("SPY", rm_spy)):
@@ -119,7 +119,7 @@ def test_multi_strategy_pause_blocks_every_strategy(sample_config, bot_state):
 
 def test_no_configured_strategies_pause_does_not_crash(sample_config, bot_state):
     global_risk = GlobalRiskManager(bot_state=bot_state)  # nothing registered
-    listener = _listener(Mock(), Mock(), sample_config, global_risk)
+    listener = _listener(Mock(state=None), Mock(), sample_config, global_risk)
     listener._handle_command("/pause")
     assert global_risk.is_manual_paused() is True
     listener._handle_command("/resume")
@@ -138,7 +138,7 @@ def test_resume_reports_remaining_circuit_breaker_halt(sample_config, bot_state)
     rm.trading_paused_by_circuit_breaker = True  # independent halt
 
     notifier = Mock()
-    listener = _listener(Mock(), rm, sample_config, global_risk, notifier=notifier)
+    listener = _listener(Mock(state=None), rm, sample_config, global_risk, notifier=notifier)
     listener._handle_command("/pause")
     listener._handle_command("/resume")
 
@@ -165,7 +165,7 @@ def test_resume_reports_env_var_halt(sample_config, bot_state, monkeypatch):
     global_risk.register_strategy("AAPL", rm)
 
     notifier = Mock()
-    listener = _listener(Mock(), rm, sample_config, global_risk, notifier=notifier)
+    listener = _listener(Mock(state=None), rm, sample_config, global_risk, notifier=notifier)
     listener._handle_command("/pause")
     listener._handle_command("/resume")
 
@@ -179,7 +179,7 @@ def test_resume_with_no_other_halts_reports_resumed(sample_config, bot_state):
     global_risk.register_strategy("AAPL", rm)
 
     notifier = Mock()
-    listener = _listener(Mock(), rm, sample_config, global_risk, notifier=notifier)
+    listener = _listener(Mock(state=None), rm, sample_config, global_risk, notifier=notifier)
     listener._handle_command("/pause")
     listener._handle_command("/resume")
 
@@ -204,7 +204,7 @@ def test_repeated_pause_resume_is_idempotent(sample_config, bot_state):
     global_risk = GlobalRiskManager(bot_state=bot_state)
     rm = _make_risk_manager("AAPL", global_risk=global_risk)
     global_risk.register_strategy("AAPL", rm)
-    listener = _listener(Mock(), rm, sample_config, global_risk)
+    listener = _listener(Mock(state=None), rm, sample_config, global_risk)
 
     listener._handle_command("/pause")
     listener._handle_command("/pause")

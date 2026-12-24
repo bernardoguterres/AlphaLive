@@ -1387,6 +1387,7 @@ class GlobalRiskManager:
         Returns:
             Dictionary with global stats
         """
+        self._check_daily_reset()
         return self.global_daily_stats.copy()
 
     def is_trading_halted(self) -> bool:
@@ -1396,4 +1397,5 @@ class GlobalRiskManager:
         Returns:
             True if all strategies should be halted
         """
+        self._check_daily_reset()
         return self.global_daily_stats["strategies_halted"]
