@@ -985,3 +985,72 @@ def test_last_attempt_for_a_bar_is_the_last_before_the_next_one(sample_strategy_
     while due := main_module._next_check_attempt(config, attempts[-1], len(attempts) - 1):
         attempts.append(due)
     assert [f"{a:%H:%M}" for a in attempts] == ["10:00", "10:02", "10:06", "10:14"]
+
+
+@pytest.mark.parametrize(
+    "timeframe, late, failures",
+    [("15Min", 0, 1), ("15Min", 4, 1), ("1Hour", 4, 2), ("1Day", 2, 1)],
+)
+def test_waiting_for_a_late_bar_does_not_use_up_the_attempts(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, late, failures
+):
+    sample_strategy_dict["timeframe"] = timeframe
+    config = StrategySchema(**sample_strategy_dict)
+    state = BotState(str(tmp_path / "state.json"))
+    checks, now = {}, OPEN
+    for late_bar in [True] * late + [False] * failures:
+        due = main_module._schedule_check_retry(config, now, checks, state, late_bar)
+        assert due is not None and due > now
+        now = due
+
+
+def test_first_attempt_just_before_the_next_bar_keeps_a_missed_exit(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    """After a restart a minute before the next bar, one failed request made the
+    bot give up the exit on a bar it had missed."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="15Min")
+    clock = Clock(monkeypatch, OPEN)
+    provider = _Provider(rig, monkeypatch, clock, "15min", pd.Timedelta(0))
+    exit_bar = pd.Timestamp("2024-01-09 10:15", tz=ET)
+
+    def decide(df, **_):
+        signal = "SELL" if df.index[-1] == exit_bar else "HOLD"
+        return {"signal": signal, "reason": "x", "confidence": 1.0}
+
+    rig.engines[rig.ticker].generate_signal.side_effect = decide
+    key = main_module._strategy_key(rig.config)
+    rig.state.set_judged_bar(rig.ticker, key, str(exit_bar - 2 * provider.step))
+    position = rig.state.state["open_positions"][rig.ticker]
+    position["opened_at"] = "2024-01-02T09:35:00-05:00"
+    real, calls = rig.market_data.get_latest_bars, []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:  # the history of the missed bars
+            raise ConnectionError("down")
+        return real(*args, **kwargs)
+
+    rig.market_data.get_latest_bars = flaky
+    clock.now = OPEN.replace(hour=10, minute=59, second=5)
+    while clock.now < OPEN.replace(hour=11, minute=10) and not rig.orders_sent:
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    assert rig.orders_sent == 1
+
+
+def test_very_first_intraday_check_uses_the_last_bar_of_yesterday(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="15Min")
+    clock = Clock(monkeypatch, OPEN)
+    provider = _Provider(rig, monkeypatch, clock, "15min", pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real().loc[
+        lambda df: _regular_hours(df.index, provider.step)
+    ]
+    clock.now = OPEN.replace(minute=30, second=2)
+    while clock.now < OPEN.replace(minute=44):
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    assert [f"{t:%d %H:%M}" for t in provider.seen] == ["08 15:45"]

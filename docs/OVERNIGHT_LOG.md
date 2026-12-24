@@ -5,6 +5,41 @@
 - **Status:** running (cut off by the usage limit from 04:45 to 05:42 and from 09:37 to 10:42 UTC)
 - **Next:** reviews nine and ten are done and their fixes are in. Judge the intraday runs on the last version, then the final suites and the report (11:25 UTC).
 
+## Final report
+
+**Is it safe on a paper account? Yes for the daily and weekly strategies, from this branch.** `main` still has the faults listed below. In the last full runs against the local simulator, with hard kills and outages, there was no double order, no short position and no lasting difference between the bot's books and the broker's. Not yet for real money, for three reasons:
+
+- Nothing has run against Alpaca itself, only against the simulator. The paper account is the test that is missing.
+- Every independent review still found faults, up to the last hours. Some were in fixes made the same night (items 50, 51, 58, 74, 84, 93 and 107 to 111). They are fixed, but rare ones are probably left.
+- The hourly and 15-minute configs need one check first: whether Alpaca's bars contain pre-market trades (see "Not verified").
+
+### Fixed, by money and risk
+
+1. **Double or unrecorded orders** when Alpaca's answer was lost, late or misleading, or two parts of the bot acted at once: 1, 6, 7, 15, 33, 48.
+2. **Stops that were not watched**: one odd or unpriced holding, a restart at the open, one stock without prices, or AlphaSignal being offline switched them off, mostly for every position at once: 10, 35, 57, 83, 100, 102, 106.
+3. **Exits that never happened** after one failed request, a day offline or an entry still open: 9, 16, 34, 72, 73, 94, 95, 96, 101.
+4. **Wrong entries**: buying back too early after a restart, deciding on an old bar, and the bear market filter, which did nothing in five strategies: 8, 47, 56, 104.
+5. **Live orders labelled PAPER**, if the live address or `ALPACA_PAPER=false` was set without `--live`: 2.
+6. **Telegram control**: `/close_all` left a buy open, hours-old commands were carried out after a restart, `/pause` could be refused: 40, 41, 43, 59.
+7. **State and accounting**: loss of the state file in a power cut, daily loss counters, splits, a broken price: 88, 91, 92, 112.
+8. **AlphaSignal** missed every filing published after its start, and could hang: 64, 65, 85.
+9. **AlphaLab and the screens**: unchecked parameters, settings that never trade, the price cache, wrong labels: 19, 20, 46, 62, 63, 68.
+
+### Decisions for you
+
+Eight, under "Needs Bernardo". Most important: the daily loss limit ignores open losses (1), a move of more than 20% also skips sells (2), and live skips entries in a bear market that the backtest takes (5).
+
+### Tests
+
+| Suite | Baseline | Now |
+|---|---|---|
+| AlphaLab backend | 824 | 993 passed |
+| AlphaLab frontend | 100 | 103 passed; lint, typecheck and build pass |
+| AlphaLive | 1247 | @LIVE@ |
+| AlphaSignal | 500 | 530 passed |
+
+No test is skipped. `verify_ecosystem.py quick` passes all 7 parts. @COMMITS@
+
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
 ## Baseline

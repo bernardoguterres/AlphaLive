@@ -1076,6 +1076,7 @@ class _CheckRetry:
     was_held: bool  # position open at the first failure
     due: Optional[datetime] = None  # None while an attempt runs or none is left
     failures: int = 0
+    waits: int = 0  # for a late bar; they do not use up the attempts
 
 
 def _next_check_attempt(
@@ -1118,8 +1119,12 @@ def _schedule_check_retry(
             was_held=_is_held(strat_cfg.ticker, bot_state),
         )
     retry = last_signal_check_map[key]
-    retry.due = _next_check_attempt(strat_cfg, now_et, retry.failures, late_bar)
-    retry.failures += 1
+    so_far = retry.waits if late_bar else retry.failures
+    retry.due = _next_check_attempt(strat_cfg, now_et, so_far, late_bar)
+    if late_bar:
+        retry.waits += 1
+    else:
+        retry.failures += 1
     return retry.due
 
 
@@ -1282,6 +1287,9 @@ def _check_signal_for_strategy(
             # First pass of the day or of this process: a bar that has ended
             # since the last check is due now, not at the next full hour.
             previous_pass = _judged_until(strat_cfg, bot_state)
+            if previous_pass is None and (now_et.hour, now_et.minute) < (9, 45):
+                # Its very first check: yesterday's last bar is due as well.
+                previous_pass = now_et.replace(hour=0, minute=0)
         last_signal_check_map[pass_key] = now_et
         if should_run_signal_check(
             strat_cfg.timeframe,
@@ -1370,8 +1378,8 @@ def _check_signal_for_strategy(
         if missing_bar is not None:
             # Deciding now would judge the bar before it a second time, and the
             # missing one never.
-            failures = retry.failures if retry is not None else 0
-            if _next_check_attempt(strat_cfg, now_et, failures, late_bar=True):
+            waits = retry.waits if retry is not None else 0
+            if _next_check_attempt(strat_cfg, now_et, waits, late_bar=True):
                 logger.info(f"{strat_cfg.ticker}: bar of {missing_bar} is not there yet")
                 finish_incomplete_check(late_bar=True)
                 return
@@ -1467,6 +1475,8 @@ def _check_signal_for_strategy(
         try:
             failures = retry.failures if retry is not None else 0
             last_attempt = _next_check_attempt(strat_cfg, now_et, failures) is None
+            if strat_cfg.timeframe in ("1Hour", "15Min") and not failures:
+                last_attempt = False  # just before the next bar, which has more
             try:
                 missed = _judge_missed_bars(
                     strat_cfg,
