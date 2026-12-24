@@ -595,11 +595,18 @@ class BotState:
     @_synchronized
     def clear_entry_timestamp(self, ticker: str):
         """Clear entry timestamp when position is closed."""
-        entry_timestamps = self.state.get("entry_timestamps", {})
-        if ticker in entry_timestamps:
-            del entry_timestamps[ticker]
-            self.state["entry_timestamps"] = entry_timestamps
+        if self._end_entry_timestamp(ticker):
             self.save()
+
+    def _end_entry_timestamp(self, ticker: str) -> bool:
+        """The position is gone. Keep its entry date aside: after a stop a
+        strategy can go on holding in its own view, and its minimum hold still
+        counts from that entry (see is_min_hold_met)."""
+        ended = self.state.setdefault("entry_timestamps", {}).pop(ticker, None)
+        if ended is None:
+            return False
+        self.state.setdefault("ended_entry_timestamps", {})[ticker] = ended
+        return True
 
     @_synchronized
     def is_min_hold_met(self, ticker: str, min_hold_weeks: int) -> bool:
@@ -607,8 +614,9 @@ class BotState:
 
         Returns True if no entry timestamp is found (fail-safe: allow exit).
         """
-        entry_timestamps = self.state.get("entry_timestamps", {})
-        ts_str = entry_timestamps.get(ticker)
+        ts_str = self.state.get("entry_timestamps", {}).get(ticker) or self.state.get(
+            "ended_entry_timestamps", {}
+        ).get(ticker)
         if ts_str is None:
             return True  # No record - allow exit
 
@@ -843,7 +851,7 @@ class BotState:
         entry_timestamps = self.state.setdefault("entry_timestamps", {})
         if opened_from_flat or round_trip_closed:
             self.state.setdefault("position_highs", {}).pop(ticker, None)
-            entry_timestamps.pop(ticker, None)
+            self._end_entry_timestamp(ticker)
         if side == "BUY":
             entry_timestamps.setdefault(ticker, now_iso)
 

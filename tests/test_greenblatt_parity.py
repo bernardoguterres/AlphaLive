@@ -19,7 +19,7 @@ Run: pytest tests/test_greenblatt_parity.py -v
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -349,3 +349,46 @@ class TestGreenblattWeeklyParityRsiExit:
                 )
                 return
         pytest.fail("Ungated engine never emitted a SELL")
+
+
+def test_minimum_hold_still_counts_after_a_stop_sold_the_position(tmp_path):
+    """After a stop the strategy goes on holding in its own view, as in the
+    backtest. Its optional exits still wait for the minimum hold, also after a
+    restart; otherwise it buys back too early."""
+    from alphalive.main import _wire_min_hold_checkers
+    from alphalive.state import BotState
+
+    config = _make_rsi_exit_config()
+    path = str(tmp_path / "state.json")
+    state = BotState(state_file=path)
+
+    def fill(side, price):
+        intent = state.create_submission_intent("AAPL", side, 1, "market")
+        state.apply_intent_fill_progress(intent["intent_id"], 1, price, 1)
+
+    fill("BUY", 100.0)
+    engine = SignalEngine(config)
+    engine.sync_position(True, 100.0, 100.0)
+    fill("CLOSE", 95.0)
+    assert engine.on_protective_exit(datetime.now(timezone.utc)) is True
+
+    # Falling long enough for no fresh cross, then a strong rise: RSI is high.
+    close = pd.Series([100.0 - i * 0.05 for i in range(70)] + [97 + i for i in range(9)])
+    bars = pd.DataFrame(
+        {"open": close, "high": close, "low": close, "close": close, "volume": 1e6}
+    )
+    bars.index = pd.date_range("2024-01-01", periods=len(bars), freq="W-MON")
+
+    for restarted in (False, True):
+        if restarted:
+            state.close()
+            state = BotState(state_file=path)
+        current = engine.copy_with_state(engine.get_state())
+        _wire_min_hold_checkers([config], {"AAPL": current}, state)
+        result = current.generate_signal(bars)
+        assert result["indicators"]["rsi"] > 65
+        assert "minimum hold" in result["reason"], result["reason"]
+        assert current.get_state()["shadow_position"] is True
+
+    fill("BUY", 90.0)  # a new trade has its own date
+    assert state.is_min_hold_met("AAPL", 1) is False
