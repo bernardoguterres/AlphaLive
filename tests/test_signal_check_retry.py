@@ -442,3 +442,62 @@ def test_intraday_buy_that_was_handed_over_is_not_repeated(
         rig.tick(clock.now)
         clock.now += timedelta(seconds=15)
     assert rig.orders_sent == 1
+
+
+def test_slow_check_does_not_swallow_the_next_bar(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(sample_strategy_dict, tmp_path, signal="HOLD", timeframe="1Hour")
+    start = OPEN.replace(hour=11, minute=0, second=5)
+    clock = Clock(monkeypatch, start)
+    bars = rig.market_data.get_latest_bars.return_value
+
+    def slow(**_):
+        clock.now += timedelta(seconds=90)
+        return bars
+
+    rig.market_data.get_latest_bars.side_effect = slow
+    checked = []
+    while clock.now < start + timedelta(hours=3):
+        before, now = rig.checks, clock.now
+        rig.tick(now)
+        if rig.checks != before:
+            checked.append((now.hour, now.minute))
+        clock.now += timedelta(seconds=31)
+    assert checked == [(11, 0), (12, 0), (13, 0)]
+
+
+def test_repeated_check_does_not_reuse_the_incomplete_bars(
+    sample_strategy_dict, tmp_path
+):
+    """Weekly bars are cached for a day, so every repeat saw the same short
+    answer and the week went without a decision."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="1Week", signal="HOLD")
+    full, cache = rig.market_data.get_latest_bars.return_value, {}
+    answers = [full.iloc[:3], full]
+    rig.market_data.get_latest_bars.side_effect = lambda **_: cache.setdefault(
+        rig.ticker, answers[0] if len(answers) == 1 else answers.pop(0)
+    )
+    rig.market_data.clear_cache.side_effect = lambda ticker: cache.pop(ticker, None)
+    rig.engines[rig.ticker].generate_signal.side_effect = lambda df, **_: {
+        "signal": "HOLD",
+        "reason": "test",
+        "confidence": 0.0,
+        "warmup_complete": len(df) > 10,
+    }
+    rig.morning()
+    assert rig.state.get_weekly_eval_key(rig.ticker) == "2024-W02"
+
+
+def test_entry_after_a_stored_sell_completed_is_allowed(sample_strategy_dict, tmp_path):
+    """The position was open at the first attempt, but its sale was decided the
+    day before."""
+    rig = Rig(sample_strategy_dict, tmp_path, signal="BUY")
+    rig.state.set_pending_exit(
+        rig.ticker, "yesterday's exit", (OPEN + timedelta(minutes=1)).isoformat()
+    )
+    bars = rig.market_data.get_latest_bars.return_value
+    rig.market_data.get_latest_bars.side_effect = [RuntimeError("timeout"), bars]
+    rig.outcomes = [SOLD, {"status": "success", "order_status": "submitted"}]
+    rig.morning()
+    rig.orders.execute_signal.assert_called_once()

@@ -831,7 +831,9 @@ def _schedule_check_retry(
     if key not in last_signal_check_map:
         last_signal_check_map[key] = _CheckRetry(
             first_failure=now_et,
-            was_held=_is_held(strat_cfg.ticker, bot_state),
+            # With a sell already decided the strategy counts as flat.
+            was_held=_is_held(strat_cfg.ticker, bot_state)
+            and bot_state.has_pending_exit(strat_cfg.ticker) is not True,
         )
     retry = last_signal_check_map[key]
     retry.due = None
@@ -977,13 +979,13 @@ def _check_signal_for_strategy(
     def check_finished() -> None:
         """No further attempt for this bar or day."""
         last_signal_check_map.pop(retry_key, None)
-        finished = time.time()
-        if retry_due and strat_cfg.timeframe in ("1Hour", "15Min"):
-            # Count from the bar this check belongs to. Counting from the late
-            # attempt would make the next bar's check look too early.
+        checked = now_et.timestamp()
+        if strat_cfg.timeframe in ("1Hour", "15Min"):
+            # Count from the bar this check belongs to. Counting from the end of
+            # a slow or repeated check would make the next one look too early.
             interval = TIMEFRAME_CHECK_INTERVALS[strat_cfg.timeframe]
-            finished -= (now_et.minute % interval) * 60 + now_et.second
-        last_signal_check_map[strat_cfg.ticker] = finished
+            checked -= (now_et.minute % interval) * 60 + now_et.second
+        last_signal_check_map[strat_cfg.ticker] = checked
 
     def finish_incomplete_check(repeat: bool = True, abandoned: bool = False) -> None:
         """End a check that reached no result. `abandoned` means a timed-out
@@ -992,6 +994,8 @@ def _check_signal_for_strategy(
             strat_cfg, now_et, morning_checks_done, bot_state
         )
         if repeat:
+            # Weekly bars are cached for a day: fetch them again.
+            market_data.clear_cache(strat_cfg.ticker)
             due = _schedule_check_retry(
                 strat_cfg, now_et, last_signal_check_map, bot_state
             )
