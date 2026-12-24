@@ -718,6 +718,7 @@ class TelegramCommandListener:
 
         # Buy orders first: one that fills after the sale would leave a position
         results = []
+        sold = False
         any_incomplete = not self._cancel_open_entries(results)
 
         # Close all positions
@@ -745,7 +746,15 @@ class TelegramCommandListener:
                 )
                 status = result.get("status")
 
-                if status == "success":
+                if result.get("fill_status") == "already_flat":
+                    results.append(
+                        f"ℹ️ {symbol}: Alpaca holds no position any more, nothing "
+                        f"was sold"
+                    )
+                elif om.dry_run is True:
+                    results.append(f"ℹ️ {symbol}: Dry run, nothing was sold")
+                elif status == "success":
+                    sold = True
                     results.append(f"✅ {symbol}: Closed")
                 elif status == "partial":
                     # Order accepted and partially filled, position still
@@ -787,7 +796,7 @@ class TelegramCommandListener:
                 "retry what's still open."
             )
         else:
-            header = "🔴 <b>Positions Closed</b>"
+            header = f"🔴 <b>{'Positions Closed' if sold else 'Close ALL'}</b>"
             footer = ""
 
         self.notifier.send_message(

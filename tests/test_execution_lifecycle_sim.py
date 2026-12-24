@@ -2687,6 +2687,24 @@ def test_stop_loss_held_up_by_a_stuck_entry_order_is_reported(
     assert "not sold" in alert[0][0] and "5 minutes" in alert[0][0]
 
 
+def test_wait_for_an_entry_order_counts_from_this_sale(sim, tmp_path, monkeypatch):
+    """The stop was hit for a moment, the price recovered, and three hours later
+    it was hit again: "For 180 minutes" was not true."""
+    om, rm, state = build(sim, tmp_path / "s.json")
+    om.notifier = Mock()
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=40, price=100.0)
+    om.sync_open_intents()
+    om.notifier.reset_mock()
+    _refuse_cancels(om, monkeypatch)
+    om.close_position("AAPL", "stop loss")
+    for minutes, alerts in ((180, 0), (185, 1)):
+        with _minutes_later(monkeypatch, minutes):
+            om.close_position("AAPL", "stop loss")
+        assert om.notifier.send_error_alert.call_count == alerts
+    assert "For 5 minutes" in om.notifier.send_error_alert.call_args[0][0]
+
+
 def _without_prices(om, monkeypatch, *fields):
     real_all, real_one = om.broker.get_all_positions, om.broker.get_position
 

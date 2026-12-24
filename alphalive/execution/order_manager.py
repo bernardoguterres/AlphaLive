@@ -976,11 +976,17 @@ class OrderManager:
                 ):
                     buy = open_buy
             if buy is not None:
-                if not buy.get("close_waiting_since"):
-                    self.state.update_submission_intent(
-                        buy["intent_id"],
-                        close_waiting_since=datetime.now(ET).isoformat(),
-                    )
+                now = datetime.now(ET)
+                last = buy.get("close_waiting_last")
+                waiting = {"close_waiting_last": now.isoformat()}
+                # Exits are tried every few minutes. After a longer break the
+                # price had recovered, and this is a new sale.
+                if (
+                    not last
+                    or (now - datetime.fromisoformat(last)).total_seconds() > 1800
+                ):
+                    waiting["close_waiting_since"] = now.isoformat()
+                self.state.update_submission_intent(buy["intent_id"], **waiting)
                 logger.warning(
                     f"Close for {ticker} deferred until entry order "
                     f"{buy.get('broker_order_id')} is cancelled ({reason})"

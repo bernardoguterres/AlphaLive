@@ -12,6 +12,7 @@ from alphalive.notifications.telegram_commands import TelegramCommandListener
 from tests.broker_sim.alpaca_sim import AlpacaSim
 from tests.test_execution_lifecycle_sim import (
     BUY,
+    _minutes_later,
     _sells,
     build,
     ctl,
@@ -296,6 +297,22 @@ def test_status_and_resume_show_a_ticker_locked_by_an_unknown_order(bot):
     assert "AAPL" in _paused_line(b)
     b.listener._handle_command("/resume")
     assert "AAPL" in said(b)[-1] and "New signals will be" not in said(b)[-1]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_close_all_does_not_call_it_closed_when_nothing_was_sold(
+    bot, monkeypatch, dry_run
+):
+    b = bot()
+    hold(b)
+    b.om.dry_run = dry_run
+    if not dry_run:
+        b.sim.state.positions.clear()  # sold by hand at Alpaca
+    with _minutes_later(monkeypatch, 60):
+        b.listener._handle_command("/close_all")
+        b.listener._handle_command("/confirm_close")
+    assert _sells(b.sim) == []
+    assert "nothing was sold" in said(b)[-1] and "Positions Closed" not in said(b)[-1]
 
 
 def test_status_names_a_dry_run(bot):

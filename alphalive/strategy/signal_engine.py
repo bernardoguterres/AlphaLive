@@ -1496,13 +1496,13 @@ class SignalEngine:
             if price_now <= trailing_stop_level:
                 self._in_position = False
                 self._entry_price = 0.0
-                self._peak_price = 0.0
+                peak, self._peak_price = self._peak_price, 0.0
                 return {
                     "signal": "SELL",
                     "confidence": 0.95,
                     "reason": (
                         f"Trailing stop: {price_now:.2f} ≤ {trailing_stop_level:.2f} "
-                        f"({trailing_stop_fraction:.0%} below peak {self._peak_price:.2f})"
+                        f"({trailing_stop_fraction:.0%} below peak {peak:.2f})"
                     ),
                     "indicators": indicators_out,
                     "warmup_complete": True,

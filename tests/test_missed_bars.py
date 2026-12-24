@@ -156,3 +156,17 @@ def test_position_is_not_held_beyond_the_holding_limit(
         entry.isoformat()
     )
     assert bot.morning(10) == sells
+
+
+def test_trailing_stop_message_names_the_peak():
+    """It said "20% below peak 0.00"."""
+    weeks = pd.date_range("2020-01-06", periods=120, freq="W-MON", tz=ET)
+    close = pd.Series([100.0] * 118 + [200.0, 120.0], index=weeks)
+    bars = pd.DataFrame(
+        {"open": close, "high": close, "low": close, "close": close, "volume": 1e6}
+    )
+    config = _config("greenblatt_weekly", {}, "1Week", bear_market_filter=False)
+    engine = SignalEngine(config)
+    engine.sync_position(True, entry_price=100.0, peak_price=200.0)
+    result = engine.generate_signal(bars)
+    assert result["signal"] == "SELL" and "below peak 200.00" in result["reason"]
