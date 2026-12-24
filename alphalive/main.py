@@ -64,6 +64,10 @@ ET = ZoneInfo("America/New_York")
 # check that keeps failing gets five attempts between 09:35 and 09:59.
 CHECK_RETRY_DELAYS = (120, 240, 480, 480)
 
+# The same for a 15Min/1Hour check that finds the newest bar missing. Usually it
+# is seconds late; if nothing was traded it never comes.
+LATE_BAR_DELAYS = (30, 30, 60, 60)
+
 # Seconds before a sell that did not go through is repeated. The last value
 # applies from then on, until the position is gone.
 EXIT_RETRY_DELAYS = (120, 240, 480, 900)
@@ -844,8 +848,27 @@ class _CheckRetry:
     failures: int = 0
 
 
+def _next_check_attempt(
+    strat_cfg, now_et: datetime, failures: int, late_bar: bool = False
+) -> Optional[datetime]:
+    """When a check is repeated that has failed `failures` times before, or None
+    when this is the last attempt for now."""
+    periodic = strat_cfg.timeframe in ("1Day", "1Week")
+    delays = LATE_BAR_DELAYS if late_bar and not periodic else CHECK_RETRY_DELAYS
+    if failures >= len(delays):
+        return None
+    due = now_et + timedelta(seconds=delays[failures])
+    if periodic and due.hour != 9:
+        return None  # past the 09:35-09:59 window
+    return due
+
+
 def _schedule_check_retry(
-    strat_cfg, now_et: datetime, last_signal_check_map: dict, bot_state
+    strat_cfg,
+    now_et: datetime,
+    last_signal_check_map: dict,
+    bot_state,
+    late_bar: bool = False,
 ):
     """Plan another attempt at a check that reached no result. Returns when it
     is due, or None when this was the last one for now. Kept in
@@ -857,11 +880,7 @@ def _schedule_check_retry(
             was_held=_is_held(strat_cfg.ticker, bot_state),
         )
     retry = last_signal_check_map[key]
-    retry.due = None
-    if retry.failures < len(CHECK_RETRY_DELAYS):
-        retry.due = now_et + timedelta(seconds=CHECK_RETRY_DELAYS[retry.failures])
-        if strat_cfg.timeframe in ("1Day", "1Week") and retry.due.hour != 9:
-            retry.due = None  # past the 09:35-09:59 window
+    retry.due = _next_check_attempt(strat_cfg, now_et, retry.failures, late_bar)
     retry.failures += 1
     return retry.due
 
@@ -1046,7 +1065,9 @@ def _check_signal_for_strategy(
             checked -= (now_et.minute % interval) * 60 + now_et.second
         last_signal_check_map[strat_cfg.ticker] = checked
 
-    def finish_incomplete_check(repeat: bool = True, abandoned: bool = False) -> None:
+    def finish_incomplete_check(
+        repeat: bool = True, abandoned: bool = False, late_bar: bool = False
+    ) -> None:
         """End a check that reached no result. `abandoned` means a timed-out
         worker may still be changing the engine."""
         _mark_periodic_check_attempted(
@@ -1056,7 +1077,7 @@ def _check_signal_for_strategy(
             # Weekly bars are cached for a day: fetch them again.
             market_data.clear_cache(strat_cfg.ticker)
             due = _schedule_check_retry(
-                strat_cfg, now_et, last_signal_check_map, bot_state
+                strat_cfg, now_et, last_signal_check_map, bot_state, late_bar
             )
             if due is not None:
                 logger.info(
@@ -1089,6 +1110,26 @@ def _check_signal_for_strategy(
             timeframe=strat_cfg.timeframe,
             lookback_bars=_signal_lookback(strat_cfg, 200),
         )
+        missing_bar = df.attrs.get("missing_bar")
+        if missing_bar is not None:
+            # Deciding now would judge the bar before it a second time, and the
+            # missing one never.
+            failures = retry.failures if retry is not None else 0
+            if _next_check_attempt(strat_cfg, now_et, failures, late_bar=True):
+                logger.info(f"{strat_cfg.ticker}: bar of {missing_bar} is not there yet")
+                finish_incomplete_check(late_bar=True)
+                return
+            logger.warning(
+                f"{strat_cfg.ticker}: bar of {missing_bar} did not arrive, deciding "
+                f"on the one of {df.index[-1]}"
+            )
+            if strat_cfg.timeframe == "1Day":
+                notifier.send_error_alert(
+                    f"⚠️ {strat_cfg.ticker}: there is no price bar for "
+                    f"{missing_bar:%Y-%m-%d}. Today's decision uses the bar of "
+                    f"{df.index[-1]:%Y-%m-%d}. This is right if the exchange was "
+                    f"closed that day."
+                )
 
         # CRITICAL: Corporate action detection (splits, special dividends).
         # >20% overnight move without volume surge = likely split. Skip to

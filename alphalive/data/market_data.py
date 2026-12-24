@@ -57,6 +57,35 @@ def fetch_tf_name(timeframe: str) -> str:
     return "1Day" if timeframe == "1Week" else timeframe
 
 
+def missing_newest_bar(
+    df: pd.DataFrame, timeframe: str, now: datetime
+) -> Optional[pd.Timestamp]:
+    """Label of the newest completed bar when `df` does not reach it, else None.
+
+    A provider can be late with a bar, and has none for an interval without a
+    trade or for a one-off closure of the exchange. Weekly bars are covered by
+    the staleness limit.
+    """
+    now_ts = pd.Timestamp(now).tz_convert(ET)
+    closed_today = now_ts.time() >= _MARKET_CLOSE_TIME
+    if timeframe == "1Day":
+        day = now_ts.normalize().tz_localize(None)
+        if not closed_today:
+            day -= pd.Timedelta(days=1)
+        while day.weekday() >= 5 or is_nyse_holiday(day.date()):
+            day -= pd.Timedelta(days=1)
+        return day if df.index[-1].date() < day.date() else None
+    if timeframe in ("15Min", "1Hour"):
+        if now_ts.weekday() >= 5 or is_nyse_holiday(now_ts.date()) or closed_today:
+            return None
+        step = pd.Timedelta(minutes=15 if timeframe == "15Min" else 60)
+        end = now_ts.floor(step)
+        if end <= now_ts.normalize() + pd.Timedelta(hours=9, minutes=30):
+            return None  # nothing of today's session has completed yet
+        return end - step if df.index[-1] < end - step else None
+    return None
+
+
 class DataStaleError(Exception):
     """Raised when data is too old for the configured timeframe."""
 
@@ -111,7 +140,9 @@ class MarketDataFetcher:
 
         Returns:
             DataFrame with columns: timestamp, open, high, low, close, volume
-            Index is timezone-aware datetime (US/Eastern)
+            Index is timezone-aware datetime (US/Eastern).
+            attrs["missing_bar"] is set when the newest completed bar is not
+            in it yet (see missing_newest_bar).
 
         Raises:
             DataStaleError: If data is too old for the timeframe
@@ -207,6 +238,9 @@ class MarketDataFetcher:
 
             # Validate data quality
             self._validate_data_quality(df, ticker, timeframe)
+            missing = missing_newest_bar(df, timeframe, datetime.now(ET))
+            if missing is not None:
+                df.attrs["missing_bar"] = missing
 
             # Cache it
             self.cache[ticker] = {
@@ -299,6 +333,11 @@ class MarketDataFetcher:
             else self.cache_ttl_seconds
         )
         age_seconds = (datetime.now(ET) - cached["timestamp"]).total_seconds()
+        if age_seconds < ttl and (
+            missing_newest_bar(cached["bars"], timeframe, datetime.now(ET)) is not None
+        ):
+            logger.debug(f"Cache miss for {ticker}: a newer bar has completed")
+            return None
         if age_seconds < ttl:
             logger.debug(f"Using cached data for {ticker} (age: {age_seconds:.0f}s)")
             return cached["bars"]

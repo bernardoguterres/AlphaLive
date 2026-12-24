@@ -14,10 +14,12 @@ import pandas as pd
 import pytest
 
 from alphalive import main as main_module
+from alphalive.data.market_data import MarketDataFetcher
 from alphalive.execution.risk_manager import GlobalRiskManager
 from alphalive.state import BotState
 from alphalive.strategy.signal_engine import SignalEngine
 from alphalive.strategy_schema import StrategySchema
+from alphalive.utils.market_holidays import is_nyse_holiday
 
 ET = ZoneInfo("America/New_York")
 OPEN = datetime(2024, 1, 9, 9, 35, tzinfo=ET)
@@ -651,3 +653,135 @@ def test_dry_run_buy_leaves_a_waiting_sell_alone(sample_strategy_dict, tmp_path)
     rig.outcomes = [{"status": "success", "order_status": "dry_run"}]
     rig.tick(OPEN)
     assert rig.ticker in rig.state.get_pending_exits()
+
+
+class _Provider:
+    """Daily or intraday bars that arrive some time after the bar has ended."""
+
+    def __init__(self, rig, monkeypatch, clock, freq, delay):
+        self.rig, self.clock, self.delay = rig, clock, delay
+        self.step = pd.Timedelta(freq) if freq else None
+        fetcher = MarketDataFetcher("K", "S")
+        monkeypatch.setattr(
+            "alphalive.data.market_data.datetime", main_module.datetime
+        )
+        fetcher.client = Mock()
+        fetcher.client.get_stock_bars.side_effect = lambda _: Mock(df=self.bars())
+        rig.market_data = fetcher
+        self.seen = []
+        engine = rig.engines[rig.ticker]
+        engine.generate_signal.side_effect = self.decide
+
+    def bars(self):
+        now = pd.Timestamp(self.clock.now)
+        if self.step is None:
+            days = pd.date_range(end=now.normalize(), periods=300, freq="B", tz=ET)
+            days = [d for d in days if not is_nyse_holiday(d.date())]
+            index = pd.DatetimeIndex(
+                [d for d in days if d + pd.Timedelta(hours=16) + self.delay <= now]
+            )
+        else:
+            index = pd.date_range(end=now.floor(self.step), periods=400, freq=self.step)
+            index = index[index + self.step + self.delay <= now]
+        return pd.DataFrame(
+            {"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1e6},
+            index=index,
+        )
+
+    def decide(self, df, **_):
+        self.seen.append(df.index[-1])
+        return {"signal": "HOLD", "reason": "test", "confidence": 0.0}
+
+
+def test_daily_check_waits_for_the_newest_session(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    """The bar of 8 January arrives late. The check used the one of 5 January,
+    marked the day as done, and a sell on the bar of the 8th was lost: one
+    missing weekday was taken for a holiday."""
+    rig = Rig(sample_strategy_dict, tmp_path)
+    clock = Clock(monkeypatch, OPEN)
+    late = pd.Timedelta(hours=17, minutes=40)  # after 16:00: 09:40 the next day
+    provider = _Provider(rig, monkeypatch, clock, None, late)
+    while clock.now < OPEN.replace(minute=59):
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    assert [f"{t:%m-%d}" for t in provider.seen] == ["01-08"]
+    rig.notifier.send_error_alert.assert_not_called()
+
+
+def test_daily_check_after_an_unplanned_closure_still_decides(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    """9 January 2025 was a day of mourning, which no rule knows."""
+    rig = Rig(sample_strategy_dict, tmp_path)
+    clock = Clock(monkeypatch, datetime(2025, 1, 10, 9, 35, tzinfo=ET))
+    provider = _Provider(rig, monkeypatch, clock, None, pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real()[lambda df: df.index.strftime("%m-%d") != "01-09"]
+    while clock.now.hour == 9:
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    assert [f"{t:%m-%d}" for t in provider.seen] == ["01-08"]
+    (alert,) = rig.notifier.send_error_alert.call_args_list
+    assert "2025-01-09" in alert[0][0]
+
+
+@pytest.mark.parametrize("day, last", [(2, "12-29"), (16, "01-12")])
+def test_daily_check_after_a_holiday_does_not_wait(
+    sample_strategy_dict, tmp_path, monkeypatch, day, last
+):
+    rig = Rig(sample_strategy_dict, tmp_path)
+    clock = Clock(monkeypatch, OPEN.replace(day=day))
+    provider = _Provider(rig, monkeypatch, clock, None, pd.Timedelta(0))
+    rig.tick(clock.now)
+    assert [f"{t:%m-%d}" for t in provider.seen] == [last]
+
+
+@pytest.mark.parametrize("timeframe, freq", [("1Hour", "1h"), ("15Min", "15min")])
+def test_intraday_check_waits_for_the_bar_that_just_ended(
+    sample_strategy_dict, tmp_path, monkeypatch, timeframe, freq
+):
+    """The check runs seconds after the bar has ended. If the provider is a
+    little later, it decided on the bar before that one a second time and never
+    on the new one."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe=timeframe)
+    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=3))
+    provider = _Provider(rig, monkeypatch, clock, freq, pd.Timedelta(seconds=50))
+    while clock.now < OPEN.replace(hour=13, minute=10):
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    step = pd.Timedelta(freq)
+    first = pd.Timestamp(OPEN.replace(hour=11, minute=0)) - step
+    expected = [first + i * step for i in range(len(provider.seen))]
+    assert provider.seen == expected and len(expected) == (3 if freq == "1h" else 9)
+    rig.notifier.send_error_alert.assert_not_called()
+
+
+def test_bars_cached_just_before_the_hour_are_not_reused_after_it(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    """A start at 10:58 loads the bars for the warm-up. They stayed in the cache
+    for five minutes, so the check at 11:00 did not see the bar of 10:00."""
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="1Hour")
+    clock = Clock(monkeypatch, OPEN.replace(hour=10, minute=58))
+    provider = _Provider(rig, monkeypatch, clock, "1h", pd.Timedelta(0))
+    rig.market_data.get_latest_bars(rig.ticker, "1Hour", 400)
+    clock.now = OPEN.replace(hour=11, minute=0, second=3)
+    rig.tick(clock.now)
+    assert [f"{t:%H:%M}" for t in provider.seen] == ["10:00"]
+
+
+def test_interval_without_a_trade_is_waited_for_only_briefly(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    rig = Rig(sample_strategy_dict, tmp_path, timeframe="15Min")
+    clock = Clock(monkeypatch, OPEN.replace(hour=11, minute=0, second=3))
+    provider = _Provider(rig, monkeypatch, clock, "15min", pd.Timedelta(0))
+    real = provider.bars
+    provider.bars = lambda: real()[lambda df: df.index != OPEN.replace(hour=10, minute=45)]
+    while clock.now < OPEN.replace(hour=11, minute=14):
+        rig.tick(clock.now)
+        clock.now += timedelta(seconds=30)
+    assert [f"{t:%H:%M}" for t in provider.seen] == ["10:30"]
+    assert rig.market_data.client.get_stock_bars.call_count == 5
