@@ -1537,6 +1537,8 @@ def _check_signal_for_strategy(
                 signal_result = missed
             else:
                 bot_state.set_held_since(strat_cfg.ticker, now_et.isoformat())
+                if order_manager_map[strat_cfg.ticker].dry_run is not True:
+                    bot_state.clear_pending_exit(strat_cfg.ticker)
                 signal_result = {
                     **signal_result,
                     "signal": "HOLD",

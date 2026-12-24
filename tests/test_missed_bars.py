@@ -17,7 +17,7 @@ import pytest
 import alphalive.main as main_module
 from alphalive.state import BotState
 from alphalive.strategy.signal_engine import SignalEngine
-from tests.test_signal_check_retry import ET, OPEN, Rig
+from tests.test_signal_check_retry import ET, OPEN, REFUSED, Rig
 from tests.test_signal_history import _config
 
 # OPEN is Tuesday 9 January 2024, 09:35.
@@ -273,6 +273,21 @@ def test_failed_attempt_does_not_move_the_start_of_the_time_held(
     held_since = state.get_open_positions()[ticker]["held_since"]
     assert held_since.startswith("2024-01-12")
     assert state.state["entry_timestamps"][ticker] == held_since
+
+
+def test_kept_position_has_no_sell_waiting_any_more(sample_strategy_dict, tmp_path):
+    """The refused sell of an older bar went out a few minutes after the
+    strategy had bought again."""
+    signals = {"01-09": "SELL", "01-10": "SELL", "01-11": "BUY"}
+    bot = Days(sample_strategy_dict, tmp_path, signals)
+    bot.rig.orders.dry_run = False
+    bot.rig.outcomes = [REFUSED] * 99
+    bot.morning(10)
+    assert bot.rig.state.has_pending_exit(bot.rig.ticker)
+    bot.morning(12)
+    decision = bot.rig.state.state["last_signals"][bot.rig.ticker]
+    assert decision["reason"].startswith("Position kept")
+    assert not bot.rig.state.has_pending_exit(bot.rig.ticker)
 
 
 def test_taking_the_start_back_leaves_a_later_position_alone(tmp_path):
