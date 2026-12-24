@@ -296,6 +296,131 @@ def test_check_cooldown(risk_manager):
     assert risk_manager.check_cooldown("AAPL", current_bar=105) is True
 
 
+@pytest.mark.parametrize("bars_tz", ["America/New_York", None])
+@pytest.mark.parametrize("saved_tz", ["America/New_York", "UTC", None])
+def test_cooldown_counts_completed_bars_after_the_last_decision(
+    risk_manager, bars_tz, saved_tz
+):
+    """The bars carry a time zone, a saved time may not (or another one)."""
+    days = pd.bdate_range("2024-03-06", periods=6, tz=bars_tz)  # clock change inside
+    risk_manager.execution_config.cooldown_bars = 2
+    assert risk_manager.check_cooldown("AAPL", days[:1]) is True  # never traded
+
+    decided = pd.Timestamp("2024-03-08", tz=saved_tz and "America/New_York")
+    if saved_tz:
+        decided = decided.tz_convert(saved_tz)
+    risk_manager.last_trade_bar_ts["AAPL"] = str(decided)
+    allowed = [risk_manager.check_cooldown("AAPL", days[:n]) for n in range(1, 7)]
+    assert allowed == [False, False, False, False, True, True]
+    assert risk_manager.check_cooldown("MSFT", days[:3]) is True
+
+
+def test_daily_loss_limit_is_reported_once_and_names_the_loss(risk_manager):
+    risk_manager.notifier = Mock()
+    risk_manager.last_reset_date = datetime.now(ET).date()
+    risk_manager.daily_pnl = -5_500.0
+    ask = dict(
+        ticker="AAPL",
+        signal="BUY",
+        account_equity=100_000.0,
+        current_positions_count=0,
+        total_portfolio_positions=0,
+        current_bar=None,
+    )
+    for _ in range(3):
+        allowed, reason = risk_manager.can_trade(**ask)
+        assert allowed is False
+        assert "$-5500.00 / 5.50%" in reason
+    risk_manager.notifier.send_alert.assert_called_once()
+    assert "5.50%" in risk_manager.notifier.send_alert.call_args[0][0]
+
+
+def test_api_budget_starts_again_every_hour(risk_manager):
+    with patch("alphalive.execution.risk_manager.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2024, 1, 12, 9, 59, 50, tzinfo=ET)
+        risk_manager._maybe_reset_api_hour()
+        for _ in range(3):
+            risk_manager.record_api_call("x")
+        risk_manager._api_limit_alerted = True
+        assert risk_manager.api_calls_this_hour == 3
+
+        clock.now.return_value = datetime(2024, 1, 12, 10, 0, 1, tzinfo=ET)
+        risk_manager.record_api_call("x")
+        assert risk_manager.api_calls_this_hour == 1
+        assert risk_manager._api_limit_alerted is False
+        risk_manager.record_api_call("x")
+        assert risk_manager.api_calls_this_hour == 2  # same hour: keeps counting
+
+        clock.now.return_value = datetime(2024, 1, 13, 10, 0, 1, tzinfo=ET)
+        risk_manager.record_api_call("x")
+        assert risk_manager.api_calls_this_hour == 1  # same hour of another day
+
+
+def test_degraded_mode_ends_and_can_start_again(risk_manager):
+    risk_manager.notifier = Mock()
+    risk_manager.exit_degraded_mode()
+    risk_manager.notifier.send_alert.assert_not_called()
+
+    for _ in range(risk_manager.broker_failure_threshold):
+        risk_manager.record_broker_failure(ConnectionError("down"))
+    assert risk_manager.degraded_mode is True
+    risk_manager.exit_degraded_mode()
+    assert risk_manager.degraded_mode is False
+    assert "CLEARED" in risk_manager.notifier.send_alert.call_args[0][0]
+
+    risk_manager.record_broker_failure(ConnectionError("one hiccup"))
+    assert risk_manager.degraded_mode is (risk_manager.broker_failure_threshold == 1)
+
+
+def test_each_operator_pause_is_named_and_ends_on_its_own():
+    state = Mock()
+    state.get_telegram_pause.return_value = False
+    state.check_dashboard_paused.return_value = False
+    manager = GlobalRiskManager(bot_state=state)
+    seen = []
+
+    def look():
+        seen.append((manager.is_manual_paused(), manager.entries_paused_reason()))
+
+    look()
+    manager.set_manual_pause("lunch")
+    look()
+    state.check_dashboard_paused.return_value = True
+    look()
+    manager.clear_manual_pause()
+    look()
+    state.check_dashboard_paused.return_value = False
+    look()
+    assert seen == [
+        (False, None),
+        (True, "Telegram /pause (lunch)"),
+        (True, "Telegram /pause (lunch)"),
+        (True, "dashboard kill switch"),
+        (False, None),
+    ]
+
+
+def test_global_halt_ends_with_the_day(risk_manager):
+    manager = GlobalRiskManager(notifier=Mock())
+    manager.register_strategy("a", risk_manager)
+    with patch("alphalive.execution.risk_manager.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2024, 1, 11, 15, 0, tzinfo=ET)
+        manager.global_daily_stats["date"] = clock.now.return_value.date()
+        risk_manager.daily_pnl = -5_000.0
+        assert manager.check_global_daily_loss(100_000.0, 5.0)[0] is False
+        risk_manager.daily_pnl = 0.0
+        assert manager.check_global_daily_loss(100_000.0, 5.0)[0] is False
+
+        clock.now.return_value = datetime(2024, 1, 12, 9, 35, tzinfo=ET)
+        assert manager.check_global_daily_loss(50_000.0, 5.0) == (True, "OK")
+        assert manager.global_daily_stats["start_equity"] == 50_000.0
+        risk_manager.daily_pnl = -2_499.0
+        assert manager.check_global_daily_loss(47_501.0, 5.0)[0] is True
+        risk_manager.daily_pnl = -2_500.0
+        assert manager.check_global_daily_loss(47_500.0, 5.0)[0] is False
+    assert manager.notifier.send_alert.call_count == 2
+
+
 def test_can_trade_all_checks_pass(risk_manager):
     """Test can_trade when all checks pass."""
     can_trade, reason = risk_manager.can_trade(
