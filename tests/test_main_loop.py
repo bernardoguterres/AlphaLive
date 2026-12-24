@@ -423,6 +423,31 @@ def test_alphasignal_preflight_stops_before_the_broker_on_misconfiguration(
             main_mocks["AlpacaBroker"].assert_called_once()
 
 
+def test_wrong_alphasignal_answer_does_not_leave_positions_without_stops(main_mocks):
+    """The host answers with its own 404 page while AlphaSignal is not deployed.
+    The bot ended at every start, and nothing watched the stops. Entries stay
+    blocked by the gate, whatever the fail policy."""
+    cfg = _make_app_config()
+    cfg.alphasignal.enabled = True
+    cfg.alphasignal.url = "http://alphasignal.test"
+    main_mocks["load_env"].return_value = cfg
+    main_mocks["sleep"].side_effect = _sleep_raises_after(1)
+    held = {"AAPL": {"qty": 5, "entry_price": 100.0}}
+    main_mocks["BotState"].return_value.get_open_positions.return_value = held
+    main_mocks["BotState"].return_value.get_position_high.return_value = 100.0
+    answer = AsyncMock(return_value=("wrong_service", "HTTP 404, service=None"))
+    with patch(
+        "alphalive.main.AlphaSignalClient.check_identity", new=answer
+    ), patch("alphalive.main.datetime") as m_dt:
+        m_dt.now.return_value = datetime(2024, 1, 6, 10, 0, tzinfo=ET)
+        main_module.main(config_path="dummy.json")
+    main_mocks["AlpacaBroker"].assert_called_once()
+    alerts = [
+        c.args[0] for c in main_mocks["notifier"].send_error_alert.call_args_list
+    ]
+    assert len([a for a in alerts if "every entry is blocked" in a]) == 1
+
+
 def test_main_sigterm_handler_sends_shutdown_notification(main_mocks):
     """The SIGTERM handler is registered via signal.signal(); capture and
     invoke it directly to verify it aggregates stats and notifies cleanly."""

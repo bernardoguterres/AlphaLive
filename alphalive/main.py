@@ -2396,9 +2396,13 @@ def main(
         if status == IDENTITY_WRONG_SERVICE:
             logger.critical(
                 f"ALPHASIGNAL_URL {app_config.alphasignal.url} is not an AlphaSignal "
-                f"service ({detail}). Fix ALPHASIGNAL_URL. Exiting."
+                f"service ({detail}). Fix ALPHASIGNAL_URL."
             )
-            sys.exit(1)
+            if not bot_state.get_open_positions():
+                logger.critical("Exiting.")
+                sys.exit(1)
+            # A host answers like this too while AlphaSignal is not deployed.
+            # Open positions need their stops; the gate blocks every entry.
         if status == IDENTITY_UNREACHABLE:
             logger.warning(
                 f"AlphaSignal at {app_config.alphasignal.url} is unreachable at "
@@ -2463,6 +2467,12 @@ def main(
         enabled=app_config.telegram.enabled,
     )
     global_risk = GlobalRiskManager(bot_state=bot_state, notifier=notifier)
+    if alphasignal_identity[0] == IDENTITY_WRONG_SERVICE:
+        notifier.send_error_alert(
+            f"⚠️ ALPHASIGNAL_URL does not answer as AlphaSignal "
+            f"({alphasignal_identity[1]}). The bot starts because positions are "
+            f"open: their stops run, every entry is blocked until this is fixed."
+        )
 
     for strategy_config in all_strategy_configs:
         strategy_name = strategy_config.strategy.name
