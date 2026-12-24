@@ -2597,3 +2597,60 @@ def test_holding_with_absent_fields_does_not_disable_other_stops(
     monkeypatch.setattr(sim.state, "position_json", answer)
     _exit_check(om, rm, state, market_data)
     assert [o["symbol"] for o in _sells(sim)] == ["AAPL"]
+
+
+def _record_sizes(om, monkeypatch):
+    asked, place = [], om.broker.place_market_order
+
+    def record(symbol, qty, *args, **kwargs):
+        asked.append(qty)
+        return place(symbol, qty, *args, **kwargs)
+
+    monkeypatch.setattr(om.broker, "place_market_order", record)
+    return asked
+
+
+@pytest.mark.parametrize("sold", [100, 40])
+@pytest.mark.parametrize("lag", [1, 99])
+def test_stop_loss_right_after_a_strategy_sell_does_not_sell_the_shares_again(
+    sim, tmp_path, monkeypatch, sold, lag
+):
+    """The strategy's sell filled a moment ago, and Alpaca's position still
+    showed the old quantity. The stop-loss in the same pass sold all of it once
+    more, which opens a short position if the account allows that."""
+    om, rm, state, _ = _held(sim, tmp_path)
+    submit(om, SELL)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=sold, price=90.0)
+    if sold < 100:
+        ctl(sim, "status", client_order_id=last_coid(sim), status="canceled")
+    asked = _record_sizes(om, monkeypatch)
+    old = SimpleNamespace(qty=100.0, side="long")
+    real, reads = om.broker.get_position, []
+
+    def lagging(symbol):
+        reads.append(symbol)
+        return old if len(reads) <= lag else real(symbol)
+
+    monkeypatch.setattr(om.broker, "get_position", lagging)
+    result = om.close_position("AAPL", "stop loss")
+    left = 100.0 - sold
+    if lag == 1:
+        assert asked == ([left] if left else [])
+    else:
+        assert asked == [] and result["status"] == "blocked"
+        # Long after the fill the broker's number is no longer a late one.
+        with _minutes_later(monkeypatch, 5):
+            om.close_position("AAPL", "stop loss")
+        assert asked[0] == 100.0
+
+
+def test_position_that_is_not_visible_yet_does_not_count_as_closed(
+    sim, tmp_path, monkeypatch
+):
+    om, rm, state = build(sim, tmp_path / "s.json")
+    submit(om, BUY)
+    ctl(sim, "fill", client_order_id=last_coid(sim), qty=100, price=100.0)
+    om.sync_open_intents()
+    monkeypatch.setattr(om.broker, "get_position", lambda _: None)
+    assert om.close_position("AAPL", "stop loss")["status"] == "blocked"
+    assert submit(om, SELL).get("nothing_held") is None

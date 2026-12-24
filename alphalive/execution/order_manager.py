@@ -70,6 +70,9 @@ _BROKER_STATUS_TO_INTENT_STATUS = {
 UNSOLD_ALERT_S = 180
 # A position report can lag this long behind a filled order without an alert.
 POSITION_LAG_S = 60
+# For this long after a fill, a position that differs from the ledger is taken
+# for a late report, not for the truth.
+POSITION_SETTLE_S = 120
 
 
 def _map_broker_order_status(status: Optional[str]) -> Optional[str]:
@@ -367,7 +370,11 @@ class OrderManager:
         # quantity (never a computed size - that could open a short). BUY is
         # sized against the CUMULATIVE cap: existing position value counts.
         try:
-            position = self.broker.get_position(ticker)
+            if signal_action == "SELL":
+                held = self._qty_to_sell(ticker)
+            else:
+                position = self.broker.get_position(ticker)
+                held = position.qty if position is not None else 0
         except Exception as e:
             logger.error(f"Could not fetch position for {signal_action} {ticker}: {e}")
             return {
@@ -375,7 +382,12 @@ class OrderManager:
                 "reason": f"Position lookup failed: {e}",
                 "retryable_before_submission": True,
             }
-        held_qty = float(position.qty) if position is not None else 0.0
+        if held is None:
+            return {
+                "status": "blocked",
+                "reason": "position not settled after the last fill",
+            }
+        held_qty = float(held)
 
         if signal_action == "SELL":
             if held_qty <= 0:
@@ -1042,6 +1054,36 @@ class OrderManager:
             if _qty_equal(qty, expected):
                 break
         return qty
+
+    def _qty_to_sell(self, ticker: str) -> Optional[Decimal]:
+        """The held quantity to size a sell from, or None while it is unclear.
+
+        Right after a fill the broker can still report the old position. Selling
+        that would sell the same shares twice."""
+        position = self.broker.get_position(ticker)
+        qty = _to_decimal(position.qty) if position is not None else Decimal("0")
+        if self.state is None:
+            return qty
+        now = datetime.now(ET)
+        if not any(
+            i["ticker"] == ticker
+            and i.get("filled_qty_applied")
+            and (now - datetime.fromisoformat(i["updated_at"])).total_seconds()
+            < POSITION_SETTLE_S
+            for i in self.state.list_all_intents()
+        ):
+            return qty
+        ledger = self.state.get_open_positions().get(ticker) or {}
+        expected = _to_decimal(ledger.get("qty"))
+        if not _qty_equal(qty, expected):
+            qty = self._held_qty(ticker, expected)
+        if _qty_equal(qty, expected):
+            return qty
+        logger.warning(
+            f"{ticker}: Alpaca reports {qty} shares, {expected} expected after the "
+            f"last fill. Not selling until that is clear."
+        )
+        return None
 
     def alert_due(self, key: str) -> bool:
         """False when `key` had an alert within the last hour. Exits are repeated
@@ -2197,7 +2239,7 @@ class OrderManager:
                 # determine the CONFIRMED remaining position fresh. Never
                 # trust a stale qty from a previous decision.
                 try:
-                    pos = self.broker.get_position(ticker)
+                    qty_decimal = self._qty_to_sell(ticker)
                 except Exception as e:
                     return {
                         "status": "error",
@@ -2205,7 +2247,13 @@ class OrderManager:
                         "fill_status": "unknown",
                     }
 
-                if pos is None or _qty_equal(pos.qty, Decimal("0")):
+                if qty_decimal is None:
+                    return {
+                        "status": "blocked",
+                        "reason": f"{reason} (position not settled after the last fill)",
+                        "fill_status": "unknown",
+                    }
+                if _qty_equal(qty_decimal, Decimal("0")):
                     return {
                         "status": "success",
                         "order_id": None,
@@ -2214,7 +2262,6 @@ class OrderManager:
                         "filled_qty": None,
                         "fill_status": "already_flat",
                     }
-                qty_decimal = _to_decimal(pos.qty)
 
             qty = float(qty_decimal)
 
