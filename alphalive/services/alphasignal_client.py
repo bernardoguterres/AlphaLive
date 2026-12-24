@@ -296,7 +296,11 @@ class AlphaSignalClient:
         t0 = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                response = await client.get(url, headers=headers)
+                # httpx applies its timeout to each read, so a server that
+                # keeps trickling bytes could hold the check indefinitely.
+                response = await asyncio.wait_for(
+                    client.get(url, headers=headers), self.timeout_seconds
+                )
                 receipt_day = datetime.now(timezone.utc).date()
                 response.raise_for_status()
                 data = response.json()
@@ -372,8 +376,10 @@ class AlphaSignalClient:
             async with httpx.AsyncClient(
                 timeout=self.timeout_seconds, follow_redirects=True
             ) as client:
-                r = await client.get(f"{self.base_url}/health/")
-        except httpx.HTTPError as exc:
+                r = await asyncio.wait_for(
+                    client.get(f"{self.base_url}/health/"), self.timeout_seconds
+                )
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
             status, detail = IDENTITY_UNREACHABLE, type(exc).__name__
         else:
             if r.status_code >= 500:
@@ -603,7 +609,7 @@ class AlphaSignalClient:
                 # but tag the result distinctly - never a clean approval.
                 score: float = sentiment["sentiment_score"]
                 if intended_direction == 2:
-                    allowed = score >= self.sentiment_threshold
+                    allowed = self.sentiment_threshold <= score <= 1
                 elif intended_direction == 0:
                     allowed = score <= -self.sentiment_threshold
                 else:
@@ -669,7 +675,8 @@ class AlphaSignalClient:
         score: float = sentiment["sentiment_score"]
 
         if intended_direction == 2:  # Long - block on strongly negative sentiment.
-            allowed = score >= self.sentiment_threshold
+            # A score above 1 does not exist: never an approval.
+            allowed = self.sentiment_threshold <= score <= 1
         elif intended_direction == 0:  # Short - block on strongly positive sentiment.
             allowed = score <= -self.sentiment_threshold
         else:

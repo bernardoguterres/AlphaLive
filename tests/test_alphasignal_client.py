@@ -382,3 +382,54 @@ async def test_long_is_blocked_only_strictly_below_threshold(score, expected):
     assert sentiment["gate_status"] == (
         GATE_STATUS_AVAILABLE_PASS if expected else GATE_STATUS_AVAILABLE_BLOCK
     )
+
+
+async def test_timeout_covers_the_whole_request():
+    """httpx applies its timeout to every read. A server trickling one byte at
+    a time held the entry check for as long as it liked."""
+
+    async def trickle(reader, writer):
+        await reader.read(100)
+        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 40\r\n\r\n")
+        try:
+            for _ in range(40):
+                await asyncio.sleep(0.05)
+                writer.write(b" ")
+                await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(trickle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = AlphaSignalClient(f"http://127.0.0.1:{port}", timeout_seconds=0.3)
+    loop = asyncio.get_running_loop()
+    with patch.dict("os.environ", {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+        started = loop.time()
+        allowed, result = await client.is_execution_allowed(TICKER, 2)
+        elapsed = loop.time() - started
+        identity, _ = await client.check_identity()
+    server.close()
+    assert result["gate_status"] == GATE_STATUS_ERROR_BYPASS
+    assert elapsed < 1.5  # the trickle alone takes 2 s
+    assert identity == "unreachable"
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+@pytest.mark.parametrize("policy", ["open", "closed"])
+async def test_score_above_one_is_never_an_approval(policy, degraded):
+    """Scores run from -1 to 1. A 7 used to count as a clean approval."""
+    client = AlphaSignalClient(fail_policy=policy)
+    answer = _sentiment_dict(7.0)
+    if degraded:
+        answer |= {
+            "degraded": True,
+            "degradation_reason": "partial_extraction_failure",
+            "latest_score": 7.0,
+            "reliable_chunk_count": 1,
+            "total_chunk_count": 2,
+        }
+    with patch.object(client, "get_sentiment", new=AsyncMock(return_value=answer)):
+        allowed, _ = await client.is_execution_allowed(TICKER, 2)
+    assert allowed is False
