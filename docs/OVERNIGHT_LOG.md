@@ -2,8 +2,8 @@
 
 - **Start:** 2026-12-24 01:42 UTC
 - **Stop:** 2026-12-24 11:42 UTC
-- **Status:** running
-- **Next:** resolve the fourth review (code of `9d12a3d`), have the Telegram changes `ce4a926`..`d6d3957` reviewed, then the dashboard: pause/halt labels, null prices, errors shown as "No open positions". Then section D (cross-repo parity) from scratch: for each exportable strategy, the same bars through AlphaLab's backtest and AlphaLive's replay.
+- **Status:** running (cut off by the usage limit from 04:45 to 05:42 UTC)
+- **Next:** resolve the fifth review (code of `313a23e`: Telegram commands, exits, sizing, signal history). Then: a daily or intraday check that runs before the newest bar has arrived (`_validate_data_quality` accepts one missing weekday), then sections E (metrics by hand, look-ahead, costs), F, G, H and I.
 
 Starting revisions: AlphaLab `ccd5e72`, AlphaLive `14c3862`, AlphaSignal `dcddc0b`.
 
@@ -75,9 +75,21 @@ AlphaLive, after the third review and section B:
 43. **`/pause` could be refused by the command rate limit** (medium), and was unknown when sent in a group as `/pause@botname`. `1ff6b81`.
 44. **Fractional positions shown as 0 shares** (tracker L6, low). `8b414ba`.
 45. **Helper scripts** (tracker L14, L15, low). `live_signal_monitor.py` used other bars and other rules than the bot; it now asks the bot's own engine. `analyze_logs.py` never found a trade and counted HOLD twice. `7c756a5`, `fe3e3d9`, `7c8240d`.
+46. **Dashboard pause and halt labels** (tracker, medium). It said "active" while the daily loss halt, the circuit breaker, the environment pause or the Telegram pause stopped trading, and "No open positions" when Alpaca did not answer. `553032a`, `d2e307a`. Tests: `tests/test_dashboard_risk_panel.py`.
+47. **The bear market filter never worked for five strategies** (high, signals). It is documented as on by default, but it needs 221 bars and every live check loaded 200. Only the MA crossover loaded more. In simulated markets it now takes away 6 to 19 of the 28 to 49 entries each strategy made before. Strategies with long periods (trend SMA 200, breakout 200, RSI 50 and more) never warmed up or saw other values than the backtest: 10 of 12 such settings differed, now none. See "Needs Bernardo" 5. `ac403ff`. Tests: `tests/test_signal_history.py`.
+48. **The same shares could be sold twice** (high, money). After a strategy's sell filled, the stop-loss or `/close_all` took its size from Alpaca's position, which can still show the old quantity: 38 of 250 runs with two threads sent such an order, now 0 of 416. On an account that allows it this opens a short position. Also: `/close_all` during a limit sell that was still being sent, and in the moment between a cancelled close and its confirmed rest. `313a23e`, `8ebcc48`.
+49. **A position that could not be sold was not reported** (high). With a close that Alpaca no longer knew, or one in the status `suspended`, `stopped` or `done_for_day`, the price was below the stop for two hours without an order or a message. It is now reported after 3 minutes and then hourly. The alert for a failed close is repeated for a new position or another error, and the text about a locked ticker names the step that really ends the lock. `8ebcc48`.
+50. **An hourly or 15-minute bar could be checked twice** (medium, caused by `533db0f` tonight), 12 of 186 hourly bars in the test, and a check could buy back right after a stop-loss. A bar missed because the loop was busy is now checked late instead of never: with 12 hourly strategies the last ones got 0 of 6 checks, now 6 of 6. `4fae45d`.
+51. **A stored sell could sell other shares** (medium, caused by `9d12a3d` tonight). The entry never filled, 500 shares bought by hand were sold. A dry run also deleted the stored sell of a live run. `4fae45d`.
+52. **Minimum hold forgotten after a stop** (low). `greenblatt_weekly` with an optional exit bought again earlier than its backtest. `bbc163f`.
+53. **Damaged state files** (low). A `schema_version` that is not a number ended the start with a TypeError instead of using the backup. `305cec8`.
+54. **Position answers with absent fields** (low) made every position unreadable, and with it every stop. `7aa17b7`.
+55. **Replay mode** (medium, no orders). It fed daily bars to weekly strategies, used prices that were not adjusted for splits, bought back at the price of a stop, kept positions it never got, and counted open trades as losses. `d4376c4`. Tests: `tests/test_replay_live_rules.py`.
 
 ## Checked, no bug found
 
+- **Cross-repo parity** (section D). Random bars and random valid settings through AlphaLab's real backtest and export, then through AlphaLive's engine, risk rules and rolling window, comparing date, side, size, price and reason of every trade: 212 runs with 2,929 trades over all seven exportable strategies, 195 runs (2,349 trades) with missing bars, 10–18% gaps and flat stretches, and 48 runs with long indicator periods. No difference with the bear market filter off (it exists only in AlphaLive).
+- Independent review of the exit code: 804 sessions with crashes inside broker calls, 1,995 runs with order faults, 403 simulated days. Its findings are items 48 to 51, 53 and 54.
 - `greenblatt_weekly` on daily bars is refused when the config is loaded (`alphalive/config.py`), whatever the file came from.
 - Sentiment per ticker, evidence check, malformed answers and weighting (tracker S3–S6): rerun on the real app with a stubbed model. The aggregate equals the hand calculation.
 - Two processes ingesting at once (tracker S10): 13 rounds with 4 processes and 21 kills, no difference between SQLite and the vectors.
@@ -99,8 +111,13 @@ AlphaLive, after the third review and section B:
 
 3. **AlphaLab's sector rotation research ranks on a close and buys at the same close** (tracker B9, `PortfolioConstructor._run_dynamic`; used by `scripts/sector_rotation_research.py` only). An existing test expects this. Options: (a) keep it; (b) rank on the previous bar. Recommendation: (b); results so far are slightly optimistic.
 4. **AlphaSignal identifies itself to the SEC as `research@alphasignal.com`.** The SEC asks for a real contact, and that domain is probably not yours. Recommendation: set your own address through the environment.
+5. **The bear market filter now really works in all strategies, and AlphaLab does not know it.** Live will skip entries that the backtest took, above all in `rsi_mean_reversion` and `bollinger_rsi_combo`, which buy falling prices. Options: (a) keep it on, as `.env.example` documents, and accept fewer trades than the backtest; (b) set `ENABLE_BEAR_MARKET_FILTER=false` for the same trades as the backtest; (c) add the filter to AlphaLab. Recommendation: (a) now, because it only blocks entries, then (c), so that the exported results describe what runs.
 
 ## Known limits, not changed
+
+- A strategy's limit sell that does not fill rests until the end of the day without a message; the stop-loss replaces it. All shipped configs use market orders.
+- If Alpaca keeps answering 404 for a close it confirmed before, the ticker stays locked. This is reported hourly, but `release_quarantine.py` does not cover it.
+- A one-off exchange closure (day of mourning, storm) is not in the holiday calendar.
 
 - A restart right after a failed 15Min or 1Hour check loses the repeat of that one bar.
 - A new BUY signal clears a stored sell decision, also while paused: the strategy wants to hold what is held.
