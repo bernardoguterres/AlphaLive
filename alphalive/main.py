@@ -1380,7 +1380,8 @@ def _check_position_exits(
     if current_prices.get(ticker) is None:
         msg = f"No price for {ticker}: its stop-loss and take-profit were not checked"
         logger.error(msg)
-        notifier.send_error_alert(f"⚠️ {msg}")
+        if order_manager_map[ticker].alert_due(f"no price {ticker}"):
+            notifier.send_error_alert(f"⚠️ {msg}")
         return
 
     if pos.current_price is not None:
