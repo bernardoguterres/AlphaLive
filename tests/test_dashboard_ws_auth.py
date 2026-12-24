@@ -91,3 +91,57 @@ class TestHttpAuthStillEnforced:
         headers = {"authorization": _basic_auth_header("correct-horse-battery-staple")}
         response = client_with_password.get("/api/health", headers=headers)
         assert response.status_code != 401
+
+
+# ---------------------------------------------------------------------------
+# Requests started by another website in the operator's browser. The browser
+# sends them with the saved password, or needs none on localhost.
+# ---------------------------------------------------------------------------
+
+FOREIGN = ["https://evil.example", "http://localhost:3000", "null"]
+
+
+@pytest.fixture
+def paused(tmp_path, monkeypatch):
+    from alphalive.state import BotState
+
+    monkeypatch.setenv("STATE_FILE", str(tmp_path / "state.json"))
+    state = BotState(str(tmp_path / "state.json"))
+    state.set_dashboard_pause(True)
+    return state
+
+
+@pytest.mark.parametrize("origin", FOREIGN)
+def test_other_websites_cannot_clear_the_kill_switch(
+    client_with_password, paused, origin
+):
+    headers = {
+        "Authorization": _basic_auth_header("correct-horse-battery-staple"),
+        "Origin": origin,
+    }
+    for path in ("/api/control/resume", "/api/control/pause", "/api/deploy"):
+        assert client_with_password.post(path, headers=headers).status_code == 403
+    assert paused.check_dashboard_paused() is True
+
+
+@pytest.mark.parametrize("origin", ["http://testserver", "https://TESTSERVER", None])
+def test_the_page_itself_and_scripts_can(client_no_password, paused, origin):
+    headers = {"Origin": origin} if origin else {}
+    answer = client_no_password.post("/api/control/resume", headers=headers)
+    assert answer.status_code == 200
+    assert paused.check_dashboard_paused() is False
+
+
+@pytest.mark.parametrize("origin", FOREIGN)
+def test_other_websites_cannot_read_the_account_feed(client_no_password, origin):
+    with patch.object(dashboard_server, "_build_payload", return_value={"account": {}}):
+        with client_no_password.websocket_connect(
+            "/ws", headers={"Origin": "http://testserver"}
+        ) as ws:
+            assert ws.receive_json() == {"account": {}}
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client_no_password.websocket_connect(
+                "/ws", headers={"Origin": origin}
+            ) as ws:
+                ws.receive_json()
+    assert refused.value.code == 1008

@@ -29,6 +29,7 @@ import sys
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -96,6 +97,15 @@ def _basic_auth_ok(headers) -> bool:
         return False
 
 
+def _from_another_site(headers) -> bool:
+    """True if a page of another website started this request. The browser adds
+    the saved password to it by itself, so the password is no protection."""
+    origin = headers.get("origin")
+    return origin is not None and (
+        urlsplit(origin).netloc.lower() != headers.get("host", "").lower()
+    )
+
+
 @app.middleware("http")
 async def _basic_auth(request: Request, call_next):
     if not _basic_auth_ok(request.headers):
@@ -104,6 +114,9 @@ async def _basic_auth(request: Request, call_next):
             status_code=401,
             headers={"WWW-Authenticate": 'Basic realm="AlphaLive Dashboard"'},
         )
+    if request.method not in ("GET", "HEAD") and _from_another_site(request.headers):
+        logger.warning(f"{request.url.path} refused: sent by another website")
+        return Response(content="Cross-site request refused", status_code=403)
     return await call_next(request)
 
 
@@ -617,13 +630,13 @@ def _build_payload() -> Dict[str, Any]:
 
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
-    if not _basic_auth_ok(websocket.headers):
+    if not _basic_auth_ok(websocket.headers) or _from_another_site(websocket.headers):
         # Reject before accept() - the connection is never upgraded, so no
         # data is ever streamed to an unauthenticated client. Code 1008
         # (Policy Violation) is the standard WebSocket close code for this.
         await websocket.close(code=1008)
         logger.warning(
-            f"WebSocket connection rejected (auth failed): {websocket.client}"
+            f"WebSocket connection rejected: {websocket.client}"
         )
         return
 
