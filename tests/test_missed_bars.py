@@ -5,6 +5,7 @@ an exit only on the bar it falls on. When the bot was off in that window the exi
 was gone: on real prices the position was then held for months, or never sold.
 """
 
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import timedelta
 
 from unittest.mock import Mock
@@ -208,6 +209,42 @@ def test_position_sold_and_bought_again_meanwhile_is_kept(
     assert main_module._holding_limit_reached(limited, df, bot.rig.state)
 
 
+@pytest.mark.parametrize(
+    "refusal", ["sentiment", "pause", "daily loss", None]
+)
+def test_position_is_kept_only_if_the_new_entry_is_allowed(
+    sample_strategy_dict, tmp_path, monkeypatch, refusal
+):
+    """On time the missed exit had been carried out, and the entry that follows
+    has to pass the sentiment gate, the pauses and the loss limits."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL", "01-11": "BUY"})
+    asked = []
+
+    async def gate(**question):
+        asked.append((question["ticker"], question["signal_direction"]))
+        return refusal != "sentiment", {"gate_status": "blocked_negative"}
+
+    monkeypatch.setattr(main_module, "run_pre_execution_checks", gate)
+    bot.rig.alphasignal = Mock()
+    risk = bot.rig.orders.risk
+    bot.morning(10)
+    if refusal == "pause":
+        risk.can_trade.return_value = (False, "Kill switch active")
+    if refusal == "daily loss":
+        risk.daily_pnl = -50_000.0
+        bot.rig.global_risk.register_strategy("s", risk)
+    sold = bot.morning(12)
+    held = bot.rig.ticker in bot.rig.state.get_open_positions()
+    if refusal is None:
+        assert (sold, held) == (0, True)
+        assert asked == [(bot.rig.ticker, 2)]
+        return
+    assert (sold, held) == (1, False)
+    signal = bot.rig.orders.execute_signal.call_args.kwargs["signal"]
+    assert signal["signal"] == "SELL"
+    assert signal["reason"].startswith("bar 01-10 (bar of 2024-01-10")
+
+
 def test_new_entry_among_missed_bars_restarts_the_holding_limit(
     sample_strategy_dict, tmp_path
 ):
@@ -353,6 +390,125 @@ def test_only_so_many_missed_bars_are_judged(
     assert bot.seen == ["01-09", "01-12", "01-15", "01-16"]
     (alert,) = bot.rig.notifier.send_error_alert.call_args_list
     assert "4 price bars" in alert[0][0] and "last 2" in alert[0][0]
+
+
+def test_exit_older_than_the_loaded_bars_is_found(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    """A check loads some 220 bars, 6 trading days of 15-minute bars. After a
+    longer outage the older exits were lost without an alert."""
+    monkeypatch.setattr(main_module, "_signal_lookback", lambda *_: 5)
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
+    bot.morning(10)
+    assert bot.morning(31) == 1
+    assert bot.seen[:3] == ["01-09", "01-10", "01-11"] and bot.seen[-1] == "01-30"
+    bot.rig.notifier.send_error_alert.assert_not_called()
+
+
+def test_outage_longer_than_the_available_history_is_reported(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main_module, "_signal_lookback", lambda *_: 5)
+    monkeypatch.setattr(main_module, "MAX_MISSED_BARS", 6)
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"})
+    bot.morning(10)
+    assert bot.morning(31) == 0
+    assert bot.seen == ["01-09"] + [f"01-{d}" for d in (22, 23, 24, 25, 26, 29, 30)]
+    (alert,) = bot.rig.notifier.send_error_alert.call_args_list
+    assert "last 6" in alert[0][0]
+
+
+def test_long_outage_without_a_position_loads_no_more_bars(
+    sample_strategy_dict, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main_module, "_signal_lookback", lambda *_: 5)
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL"}, held=False)
+    bot.morning(10)
+    assert bot.morning(31) == 0
+    sizes = [
+        c.kwargs["lookback_bars"]
+        for c in bot.rig.market_data.get_latest_bars.call_args_list
+    ]
+    assert max(sizes) == 9
+    bot.rig.notifier.send_error_alert.assert_not_called()
+
+
+def test_missed_bar_without_enough_history_is_repeated(sample_strategy_dict, tmp_path):
+    """The feed can answer with too few bars. The newest bar is tried again then;
+    a missed one was ticked off, and its exit was lost."""
+    short = {"signal": "HOLD", "reason": "y", "confidence": 0, "warmup_complete": False}
+    signals = {"01-10": short}
+    bot = Days(sample_strategy_dict, tmp_path, signals)
+    bot.morning(10)
+    assert bot.morning(12) == 0
+    bot.rig.notifier.send_error_alert.assert_not_called()
+    signals["01-10"] = "SELL"
+    assert bot.morning(16) == 1
+
+
+def _whole_morning(bot, day):
+    bot.today = OPEN.replace(day=day)
+    bot.rig.done.clear()
+    bot.rig.last_checks.clear()
+    for minute in range(25):
+        bot.rig.tick(bot.today + timedelta(minutes=minute))
+    return bot.rig.orders_sent
+
+
+@pytest.mark.parametrize("problem", ["timeout", "download", "short", "failed"])
+def test_trouble_with_missed_bars_does_not_block_the_newest_one(
+    sample_strategy_dict, tmp_path, problem
+):
+    """Every morning ended without a decision, with five alerts."""
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": "SELL", "01-11": "SELL"})
+    bot.morning(10)
+    engine = bot.rig.engines[bot.rig.ticker]
+    engine.copy_with_state.return_value = engine
+    judge = engine.generate_signal.side_effect
+    load = bot.rig.market_data.get_latest_bars.side_effect
+    usual = main_module._signal_lookback(bot.rig.config, 200)
+
+    def decide(df, **kwargs):
+        result = judge(df, **kwargs)
+        if f"{df.index[-1]:%m-%d}" == "01-10":
+            if problem == "timeout":
+                raise FutureTimeoutError()
+            result = {**result, "signal": "HOLD"}
+            result["warmup_complete"] = problem != "short"
+            result["failed"] = problem == "failed"
+        return result
+
+    def bars(ticker, timeframe, lookback_bars):
+        if problem == "download" and lookback_bars > usual:
+            raise ValueError("no bars that far back")
+        return load(ticker, timeframe, lookback_bars)
+
+    engine.generate_signal.side_effect = decide
+    bot.rig.market_data.get_latest_bars.side_effect = bars
+    assert _whole_morning(bot, 12) == 1
+    last = bot.rig.notifier.send_error_alert.call_args_list[-1][0][0]
+    assert "could not be checked for an exit" in last
+
+
+def test_missed_exit_during_the_sale_by_a_stop_is_remembered(
+    sample_strategy_dict, tmp_path
+):
+    """The stop's order can still fail. Then the strategy's own exit stands."""
+    exit_ = {
+        "signal": "HOLD",
+        "reason": "stop is selling",
+        "confidence": 1.0,
+        "shadow_exit": True,
+        "strategy_reason": "RSI overbought",
+    }
+    bot = Days(sample_strategy_dict, tmp_path, {"01-10": exit_})
+    bot.rig.orders.dry_run = False
+    bot.morning(10)
+    order = bot.rig.state.create_submission_intent(bot.rig.ticker, "CLOSE", 10, "market")
+    bot.rig.state.update_submission_intent(order["intent_id"], status="submitted")
+    assert bot.morning(12) == 0
+    pending = bot.rig.state.get_pending_exits()[bot.rig.ticker]
+    assert pending["reason"].startswith("RSI overbought (bar of 2024-01-10")
 
 
 def test_missed_bars_are_judged_on_the_history_of_their_day(

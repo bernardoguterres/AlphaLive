@@ -57,11 +57,13 @@ class Rig:
         self.engines = {self.ticker: engine}
         self.orders = Mock()
         self.orders.risk.signal_timeout_seconds = 5
+        self.orders.risk.can_trade.return_value = (True, "OK")
         self.orders.execute_signal.side_effect = self._execute
         self.orders.close_position.side_effect = self._execute
         self.outcomes = []
         self.notifier = Mock()
         self.done, self.last_checks = set(), {}
+        self.alphasignal, self.global_risk = None, GlobalRiskManager()
 
     def _execute(self, **_):
         outcome = self.outcomes.pop(0) if self.outcomes else SOLD
@@ -88,10 +90,10 @@ class Rig:
             self.market_data,
             self.engines,
             {self.ticker: self.orders},
-            None,
+            self.alphasignal,
             self.broker,
             self.notifier,
-            GlobalRiskManager(),
+            self.global_risk,
             self.state,
         )
 

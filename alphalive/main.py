@@ -694,6 +694,18 @@ def _missed_bars(strat_cfg, df, bot_state):
     return df.index[(df.index > pd.Timestamp(judged)) & (df.index < df.index[-1])]
 
 
+def _undecided(result: dict) -> bool:
+    """No decision: an error, or too few bars in the answer of the data feed."""
+    return result.get("failed") is True or not result.get("warmup_complete", True)
+
+
+def _unchecked_bars(ticker: str, what: str) -> str:
+    return (
+        f"⚠️ {ticker}: price bars missed while the bot was off could not be checked "
+        f"for an exit signal ({what}). Check whether the position should still be open."
+    )
+
+
 def _judge_missed_bars(
     strat_cfg,
     market_data,
@@ -709,27 +721,34 @@ def _judge_missed_bars(
     Most strategies report an exit only on the bar it falls on. If that bar was
     never judged, the position stayed open until the next complete trade, which
     can take months. Returns such an exit, unless the strategy bought again
-    after it, or a failed result. A missed BUY is not made up for."""
+    after it, or the result of a bar that must be tried again (see
+    _undecided). A missed BUY is not made up for."""
     ticker = strat_cfg.ticker
     missed = _missed_bars(strat_cfg, df, bot_state)
     if missed.empty:
         return None
 
-    logger.warning(f"{ticker}: judging {len(missed)} bar(s) that were missed")
     position = bot_state.get_open_positions().get(ticker)
-    if position and len(missed) > MAX_MISSED_BARS:
-        notifier.send_error_alert(
-            f"⚠️ {ticker}: {len(missed)} price bars were missed while the bot was "
-            f"off. Only the last {MAX_MISSED_BARS} are checked for an exit signal. "
-            f"Check whether the position should still be open."
-        )
-    missed = missed[-MAX_MISSED_BARS:]
     lookback = _signal_lookback(strat_cfg, 200)
+    judged = pd.Timestamp(bot_state.get_judged_bar(ticker, _strategy_key(strat_cfg)))
+    # The bars of a check cover 6 trading days of 15-minute bars. An older exit
+    # counts as well.
+    longer = position and judged < df.index[0]
     history = market_data.get_latest_bars(
         ticker=ticker,
         timeframe=strat_cfg.timeframe,
-        lookback_bars=lookback + len(missed),
+        lookback_bars=lookback + (MAX_MISSED_BARS if longer else len(missed)),
     )
+    if longer:
+        missed = _missed_bars(strat_cfg, history.loc[: df.index[-1]], bot_state)
+    if position and (len(missed) > MAX_MISSED_BARS or judged < history.index[0]):
+        notifier.send_error_alert(
+            f"⚠️ {ticker}: at least {len(missed)} price bars were missed while the "
+            f"bot was off. Only the last {MAX_MISSED_BARS} are checked for an exit "
+            f"signal. Check whether the position should still be open."
+        )
+    missed = missed[-MAX_MISSED_BARS:]
+    logger.warning(f"{ticker}: judging {len(missed)} bar(s) that were missed")
     length = BAR_LENGTH[strat_cfg.timeframe]
     opened_at = pd.Timestamp((position or {}).get("opened_at") or 0)
     if opened_at.tzinfo is None:
@@ -742,7 +761,7 @@ def _judge_missed_bars(
         if state["in_position"] and state["peak_bar_ts"] is None and len(held):
             engine.restore_state({**state, "peak_bar_ts": str(held[0])})
 
-    exit_ = None
+    exit_, left_out = None, []
     min_hold_checker = engine.min_hold_checker
     try:
         for bar in missed:
@@ -755,28 +774,64 @@ def _judge_missed_bars(
             _, result = _evaluate_runtime_signal(
                 strat_cfg, market_data, window, generate_signal
             )
-            if result.get("failed") is True:
+            if _undecided(result) and (position or result.get("failed") is True):
                 if not last_attempt:
                     return result
                 # It must not keep the newest bar from being judged.
                 logger.error(f"{ticker}: bar of {bar} left out: {result['reason']}")
+                left_out.append(f"{bar:%Y-%m-%d %H:%M}")
             elif result["signal"] == "BUY" and exit_:
                 exit_ = None
                 # A weekly bar is acted on in the week after it.
                 wait = timedelta(days=7) if strat_cfg.timeframe == "1Week" else length
                 bot_state.set_held_since(ticker, (bar + wait).isoformat())
-            elif result["signal"] == "SELL" and position and bar + length > opened_at:
-                exit_ = {
-                    **result,
-                    "reason": f"{result['reason']} (bar of {bar:%Y-%m-%d %H:%M}, "
-                    f"judged late)",
-                }
+            elif (
+                (result["signal"] == "SELL" or result.get("shadow_exit"))
+                and position
+                and bar + length > opened_at
+            ):
+                late = f"(bar of {bar:%Y-%m-%d %H:%M}, judged late)"
+                exit_ = {**result, "reason": f"{result['reason']} {late}"}
+                if result.get("shadow_exit"):
+                    exit_["strategy_reason"] = f"{result['strategy_reason']} {late}"
     finally:
         engine.min_hold_checker = min_hold_checker
+    if left_out and position:
+        notifier.send_error_alert(_unchecked_bars(ticker, ", ".join(left_out)))
     if exit_ is None:
         # A missed BUY was not carried out, so the engine is not in a position.
         _sync_engines_with_ledger({ticker: engine}, bot_state, save=False)
     return exit_
+
+
+def _entry_refused(
+    strat_cfg, alphasignal_client, broker, risk, global_risk
+) -> Optional[str]:
+    """Why a BUY of this strategy would be refused now, or None."""
+    equity = broker.get_account().equity
+    allowed, reason = risk.can_trade(
+        ticker=strat_cfg.ticker,
+        signal="BUY",
+        account_equity=equity,
+        current_positions_count=0,
+        total_portfolio_positions=0,
+        current_bar=None,
+    )
+    if allowed:
+        allowed, reason = global_risk.check_global_daily_loss(
+            account_equity=equity,
+            max_daily_loss_pct=strat_cfg.risk.max_daily_loss_pct,
+        )
+    if allowed and alphasignal_client is not None:
+        allowed, prediction = asyncio.run(
+            run_pre_execution_checks(
+                alphasignal_client=alphasignal_client,
+                ticker=strat_cfg.ticker,
+                signal_direction=2,
+            )
+        )
+        reason = f"sentiment gate: {prediction.get('gate_status')}"
+    return None if allowed else reason
 
 
 def _holding_limit_reached(strat_cfg, df, bot_state) -> Optional[str]:
@@ -1343,39 +1398,46 @@ def _check_signal_for_strategy(
                 timeout=timeout
             )
 
+        rebought = False
         try:
             failures = retry.failures if retry is not None else 0
-            missed = _judge_missed_bars(
-                strat_cfg,
-                market_data,
-                df,
-                engine,
-                generate_with_timeout,
-                bot_state,
-                notifier,
-                last_attempt=_next_check_attempt(strat_cfg, now_et, failures) is None,
-            )
-            if missed and missed.get("failed") is True:
+            last_attempt = _next_check_attempt(strat_cfg, now_et, failures) is None
+            try:
+                missed = _judge_missed_bars(
+                    strat_cfg,
+                    market_data,
+                    df,
+                    engine,
+                    generate_with_timeout,
+                    bot_state,
+                    notifier,
+                    last_attempt=last_attempt,
+                )
+            except Exception as e:
+                if not last_attempt:
+                    raise
+                # The newest bar must not wait for them day after day.
+                missed, problem = None, str(e) or type(e).__name__
+                logger.error(f"{strat_cfg.ticker}: missed bars: {problem}", exc_info=True)
+                if _is_held(strat_cfg.ticker, bot_state):
+                    notifier.send_error_alert(
+                        _unchecked_bars(strat_cfg.ticker, problem)
+                    )
+                # A call that timed out can still be working with the old ones.
+                executor.shutdown(wait=False)
+                executor = ThreadPoolExecutor(max_workers=1)
+                engine = engine.copy_with_state(pre_check_state)
+                signal_engine_map[strat_cfg.ticker] = engine
+            if missed and _undecided(missed):
                 signal_result = missed
             else:
                 df, signal_result = _evaluate_runtime_signal(
                     strat_cfg, market_data, df, generate_with_timeout
                 )
-                decided = signal_result["signal"] != "HOLD" or (
-                    signal_result.get("failed") is True
-                    or not signal_result.get("warmup_complete", True)
-                )
+                decided = signal_result["signal"] != "HOLD" or _undecided(signal_result)
                 if missed and not decided:
                     signal_result, decided = missed, True
-                elif missed and signal_result["signal"] == "BUY":
-                    # Sold and bought again: the position is already there.
-                    bot_state.set_held_since(strat_cfg.ticker, now_et.isoformat())
-                    signal_result = {
-                        **signal_result,
-                        "signal": "HOLD",
-                        "reason": f"Position kept: {missed['reason']}, then "
-                        f"{signal_result['reason']}",
-                    }
+                rebought = missed and signal_result["signal"] == "BUY"
                 limit = _holding_limit_reached(strat_cfg, df, bot_state)
                 if limit and not decided:
                     signal_result = {**signal_result, "signal": "SELL", "reason": limit}
@@ -1394,6 +1456,28 @@ def _check_signal_for_strategy(
             return
         finally:
             executor.shutdown(wait=False)
+
+        if rebought:
+            # Sold and bought again: the position is already there. If the entry
+            # is refused, only the exit is left.
+            refused = _entry_refused(
+                strat_cfg,
+                alphasignal_client,
+                broker,
+                order_manager_map[strat_cfg.ticker].risk,
+                global_risk,
+            )
+            if refused:
+                logger.warning(f"{strat_cfg.ticker}: no new entry ({refused})")
+                signal_result = missed
+            else:
+                bot_state.set_held_since(strat_cfg.ticker, now_et.isoformat())
+                signal_result = {
+                    **signal_result,
+                    "signal": "HOLD",
+                    "reason": f"Position kept: {missed['reason']}, then "
+                    f"{signal_result['reason']}",
+                }
 
         logger.info(
             f"Signal: {signal_result['signal']} | "
