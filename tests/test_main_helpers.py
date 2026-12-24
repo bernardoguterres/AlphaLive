@@ -2398,6 +2398,19 @@ def test_restore_engine_states_no_ledger_position_forces_flat(sample_strategy_co
     bot_state.save_engine_state.assert_called_once()
 
 
+def test_restore_engine_states_drops_a_shadow_without_a_position(
+    sample_strategy_config,
+):
+    """Earlier versions could save this after a restart. The next BUY, if it
+    was blocked, then stayed in the engine as a position nobody holds."""
+    engine, _ = _restore_setup(
+        sample_strategy_config,
+        ledger={},
+        saved={"in_position": False, "shadow_position": True, "vwap_position": 0},
+    )
+    assert engine.restore_state.call_args[0][0]["shadow_position"] is False
+
+
 def test_restore_engine_states_vwap_long_without_ledger_reset(sample_strategy_config):
     """vwap_position=1 implies a long the broker doesn't have."""
     engine, _ = _restore_setup(

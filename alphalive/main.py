@@ -417,6 +417,9 @@ def _restore_engine_states(
                     )
                     if sanitized.get("vwap_position") == 1:
                         sanitized["vwap_position"] = 0
+                # A shadow without a strategy position (saved by an earlier
+                # version) would later turn a blocked BUY into a phantom long.
+                sanitized["shadow_position"] = False
                 engine.restore_state(sanitized)
                 bot_state.save_engine_state(ticker, engine.get_state())
             continue
