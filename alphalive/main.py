@@ -20,6 +20,8 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from alphalive.config import (
     load_config_path,
     load_env,
@@ -85,6 +87,16 @@ LATE_BAR_DELAYS = (30, 30, 60, 60)
 EXIT_RETRY_DELAYS = (120, 240, 480, 900)
 
 # Timeframe-aware signal check intervals
+BAR_LENGTH = {
+    "1Week": timedelta(days=7),
+    "1Day": timedelta(days=1),
+    "1Hour": timedelta(hours=1),
+    "15Min": timedelta(minutes=15),
+}
+
+# Most bars judged afterwards when no check ran for a long time.
+MAX_MISSED_BARS = 100
+
 TIMEFRAME_CHECK_INTERVALS = {
     "1Day": None,  # Handled by morning_check_done flag
     "1Hour": 60,  # Check every 60 minutes
@@ -661,6 +673,79 @@ def _evaluate_runtime_signal(strategy_config, market_data, df, generate_signal):
     return expanded, generate_signal(expanded, history_start_known=False)
 
 
+def _judge_missed_bars(
+    strat_cfg, market_data, df, engine, generate_signal, bot_state
+) -> Optional[dict]:
+    """Judge the bars that ended while no check could run, oldest first.
+
+    Most strategies report an exit only on the bar it falls on. If that bar was
+    never judged, the position stayed open until the next complete trade, which
+    can take months. Returns such an exit, unless the strategy bought again
+    after it, or a failed result. A missed BUY is not made up for."""
+    ticker, judged = strat_cfg.ticker, bot_state.get_judged_bar(strat_cfg.ticker)
+    if not isinstance(judged, str):
+        return None  # first check of this ticker
+    missed = df.index[(df.index > pd.Timestamp(judged)) & (df.index < df.index[-1])]
+    missed = missed[-MAX_MISSED_BARS:]
+    if missed.empty:
+        return None
+
+    logger.warning(
+        f"{ticker}: {len(missed)} bar(s) since {judged} were not judged, "
+        f"judging them now"
+    )
+    lookback = _signal_lookback(strat_cfg, 200)
+    history = market_data.get_latest_bars(
+        ticker=ticker,
+        timeframe=strat_cfg.timeframe,
+        lookback_bars=lookback + len(missed),
+    )
+    exit_ = None
+    min_hold_checker = engine.min_hold_checker
+    try:
+        for bar in missed:
+            if strat_cfg.strategy.name == "greenblatt_weekly":
+                weeks = strat_cfg.strategy.parameters.get("min_hold_bars", 52)
+                engine.min_hold_checker = lambda t=bar: bot_state.is_min_hold_met(
+                    ticker, weeks, as_of=t + timedelta(days=7)
+                )
+            window = history.loc[:bar].tail(lookback)
+            _, result = _evaluate_runtime_signal(
+                strat_cfg, market_data, window, generate_signal
+            )
+            if result.get("failed") is True:
+                return result
+            if result["signal"] == "BUY":
+                exit_ = None
+            elif result["signal"] == "SELL":
+                exit_ = {
+                    **result,
+                    "reason": f"{result['reason']} (bar of {bar:%Y-%m-%d %H:%M}, "
+                    f"judged late)",
+                }
+    finally:
+        engine.min_hold_checker = min_hold_checker
+    return exit_ if _is_held(ticker, bot_state) else None
+
+
+def _holding_limit_reached(strat_cfg, df, bot_state) -> Optional[str]:
+    """The RSI strategy's max_holding_days, counted from the real entry.
+
+    The strategy works out its position from a window of bars, which can tell
+    another story than the entry that was made. Then its own limit never
+    applied to the position."""
+    ledger = bot_state.get_open_positions()
+    if strat_cfg.strategy.name != "rsi_mean_reversion" or not isinstance(ledger, dict):
+        return None
+    opened_at = (ledger.get(strat_cfg.ticker) or {}).get("opened_at")
+    if not opened_at:
+        return None
+    limit = strat_cfg.strategy.parameters.get("max_holding_days", 40)
+    ends = df.index + BAR_LENGTH[strat_cfg.timeframe]
+    held = int((ends > pd.Timestamp(opened_at)).sum())
+    return f"Max hold {limit}d (held {held} bars)" if held >= limit else None
+
+
 def _run_startup_warmup(
     all_strategy_configs: list,
     market_data,
@@ -1177,6 +1262,7 @@ def _check_signal_for_strategy(
                     f"Likely stock split/reverse split.\n"
                     f"Signal check skipped today for safety."
                 )
+                bot_state.set_judged_bar(strat_cfg.ticker, str(df.index[-1]))
                 _mark_periodic_check_done(
                     strat_cfg, now_et, morning_checks_done, bot_state, notifier
                 )
@@ -1203,9 +1289,24 @@ def _check_signal_for_strategy(
             )
 
         try:
-            df, signal_result = _evaluate_runtime_signal(
-                strat_cfg, market_data, df, generate_with_timeout
+            missed = _judge_missed_bars(
+                strat_cfg, market_data, df, engine, generate_with_timeout, bot_state
             )
+            if missed and missed.get("failed") is True:
+                signal_result = missed
+            else:
+                df, signal_result = _evaluate_runtime_signal(
+                    strat_cfg, market_data, df, generate_with_timeout
+                )
+                decided = signal_result["signal"] != "HOLD" or (
+                    signal_result.get("failed") is True
+                    or not signal_result.get("warmup_complete", True)
+                )
+                if missed and not decided:
+                    signal_result, decided = missed, True
+                limit = _holding_limit_reached(strat_cfg, df, bot_state)
+                if limit and not decided:
+                    signal_result = {**signal_result, "signal": "SELL", "reason": limit}
         except FutureTimeoutError:
             logger.critical(
                 f"Signal generation timed out after {timeout}s for "
@@ -1507,6 +1608,7 @@ def _check_signal_for_strategy(
         bot_state,
         save=False,
     )
+    bot_state.set_judged_bar(strat_cfg.ticker, str(df.index[-1]))
     bot_state.save_engine_state(
         strat_cfg.ticker, signal_engine_map[strat_cfg.ticker].get_state()
     )

@@ -428,6 +428,7 @@ class BotState:
             "pending_exits": {},  # {ticker: {...}} - sells decided, not yet carried out
             "submission_intents": {},  # {intent_id: {...}} - order submission-intent lifecycle
             "weekly_eval_keys": {},  # {ticker: "YYYY-Www"} - last evaluated ISO week per 1Week strategy
+            "judged_bars": {},  # {ticker: newest bar a completed check has judged}
             "daily_eval_dates": {},  # {ticker: "YYYY-MM-DD"} - last completed 1Day evaluation
             "telegram_paused": False,  # global Telegram /pause flag, survives restarts
             # {strategy_key: {date, trades_today, daily_pnl, consecutive_losses,
@@ -614,8 +615,11 @@ class BotState:
         return True
 
     @_synchronized
-    def is_min_hold_met(self, ticker: str, min_hold_weeks: int) -> bool:
-        """Check elapsed weekly periods on the strategy's US/Eastern schedule.
+    def is_min_hold_met(
+        self, ticker: str, min_hold_weeks: int, as_of: Optional[datetime] = None
+    ) -> bool:
+        """Check elapsed weekly periods on the strategy's US/Eastern schedule,
+        now or at the time `as_of`.
 
         Returns True if no entry timestamp is found (fail-safe: allow exit).
         """
@@ -630,7 +634,7 @@ class BotState:
             if entry_dt.tzinfo is None:
                 raise ValueError("missing timezone")
             entry_date = entry_dt.astimezone(ET).date()
-            today = datetime.now(ET).date()
+            today = (as_of or datetime.now(ET)).astimezone(ET).date()
             entry_week = entry_date - timedelta(days=entry_date.weekday())
             current_week = today - timedelta(days=today.weekday())
             weeks_held = (current_week - entry_week).days // 7
@@ -1056,6 +1060,16 @@ class BotState:
         dates = self.state.setdefault("daily_eval_dates", {})
         dates[ticker] = today
         return self.save()
+
+    @_synchronized
+    def get_judged_bar(self, ticker: str) -> Optional[str]:
+        """Start time of the newest bar a completed signal check has judged."""
+        return self.state.get("judged_bars", {}).get(ticker)
+
+    @_synchronized
+    def set_judged_bar(self, ticker: str, bar: str) -> None:
+        """Kept in memory; the next save() writes it."""
+        self.state.setdefault("judged_bars", {})[ticker] = bar
 
     def set_dashboard_pause(self, paused: bool):
         """Set the dashboard kill switch.

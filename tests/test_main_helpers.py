@@ -408,7 +408,9 @@ def _make_ohlcv_df(n=5, base=100.0):
                 "volume": 1000,
             }
         )
-    return pd.DataFrame(rows)
+    # Bars from Alpaca always carry their time.
+    days = pd.bdate_range(end="2023-12-29", periods=n, tz=ET)
+    return pd.DataFrame(rows, index=days)
 
 
 @pytest.mark.parametrize("slow_period", [200, 500])

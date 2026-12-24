@@ -60,9 +60,10 @@ def strategy_history_bars(params: dict) -> int:
     The longest rolling window has to fill, and then leave bars over: several
     strategies work out their current position by replaying the window. RSI is
     smoothed over all earlier bars; after 14 periods the part that is missing
-    weighs less than one millionth. A replay starts flat, so it needs a few
-    whole trades, each as long as the holding limit and cooldown, to end up
-    with the same position as the full history.
+    weighs less than one millionth. A replay starts flat. After a few whole
+    trades, each as long as the holding limit and cooldown, it nearly always has
+    the same position as the full history; with very long holding limits not
+    always (main._holding_limit_reached covers that).
     """
 
     def largest(*keys):
